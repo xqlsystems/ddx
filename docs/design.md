@@ -1405,8 +1405,8 @@ A `jvp`'s tangent may be a number, the same at every row:
 an expression row by row. The program writes the number into its plan beside
 each `wrt` value, so there is no tangent table to register, join or check,
 and rows that share their dims, or a table with none (a bare list of depths
-`t(x)`), are no obstacle. The number is part of the
-key the program is kept under.
+`t(x)`), are no obstacle. The number is part of the key the program is kept
+under.
 
 Along numbers, one `SELECT` may hold any number of directions:
 `jvp(f, p.a, 1) AS da, jvp(f, p.b, 1) AS db` is each row's gradient of `f`, its
@@ -1430,10 +1430,10 @@ several statements, each a `Derivative`: `Grad`, `Vjp` with its cotangent,
 or `Jvp` with its tangent, a query or a number. It plans one program per
 distinct derivative: per objective for `grad`, per objective and cotangent
 for `vjp` (so statements updating different tables pay for one backward
-pass), per `SELECT` for `jvp`, whose `f` is the
-`SELECT` with each `jvp(e, …)` written `e`. For each in turn it plans the
-query on the engine, builds the program, registers its cotangent or tangent
-as the program's input table (a number needs none) and runs it. A query whose CTEs read one
+pass), per `SELECT` for `jvp`, whose `f` is the `SELECT` with each
+`jvp(e, …)` written `e`. For each in turn it plans the query on the engine,
+builds the program, registers its cotangent or tangent as the program's input
+table (a number needs none) and runs it. A query whose CTEs read one
 another more than once is planned in pieces: an engine inlines a CTE at
 every read, so a model whose layers each read the last twice would reach
 the engine's optimizer and ddx at a size exponential in its depth (a GPT's

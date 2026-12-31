@@ -108,7 +108,8 @@ impl Derivatives {
     /// Find each statement's calls and plan the derivatives they need: for
     /// `grad` and `vjp`, one per query (and cotangent), with respect to
     /// every column asked about; for `jvp`, one per `SELECT` (along numbers,
-    /// or along one table). A call that another's query or seed reads is planned first.
+    /// or along one table). A call that another's query or seed reads is
+    /// planned first.
     pub fn plan(statements: &[&str], dialect: &dyn Dialect) -> Result<Derivatives> {
         let mut planned = Vec::new();
         let mut texts = Vec::with_capacity(statements.len());

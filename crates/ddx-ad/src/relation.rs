@@ -83,9 +83,10 @@ impl Table {
         &self.schema.names
     }
 
-    /// It, refused if it has no dims. A cotangent, or a table of tangents, is
-    /// keyed by its table's dims. With none, nothing tells one row's from
-    /// another's, and every row would get the sum.
+    /// Returns this table if it has at least one dim, or an error otherwise.
+    /// A cotangent, or a table of tangents, is keyed by its table's dims; with
+    /// none, nothing tells one row's from another's, and every row would get
+    /// the sum.
     pub(crate) fn identified(self) -> Result<Self> {
         if self.dims.is_empty() {
             return Err(AdError::InvalidWrt(format!(

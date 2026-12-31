@@ -682,7 +682,8 @@ async fn only_asked_for_pairs_are_computed() {
         .await
     );
 
-    // Grouped aggregate: 2 measures along 2 different directions -> 2 tangents, not 4.
+    // Grouped aggregate: 2 measures along 2 different directions give 2
+    // tangents, not 4.
     let grouped = "SELECT g, \
                    jvp(SUM(a * b), p.a, 1) AS da, \
                    jvp(AVG(a + b), p.b, 1) AS db \
@@ -703,7 +704,8 @@ async fn only_asked_for_pairs_are_computed() {
         .await
     );
 
-    // Reused expression: 3 asked-for (expression, direction) pairs -> 3 tangents, not 4.
+    // Reused expression: 3 asked-for (expression, direction) pairs give 3
+    // tangents, not 4.
     let reused = "SELECT i, sin(a * b) AS y, \
                   jvp(sin(a * b), p.a, 1) AS da, \
                   jvp(sin(a * b), p.b, 1) AS db, \

@@ -27,8 +27,9 @@
 //!
 //! A `wrt` table is read joined to its tangent table on its dims; a row the
 //! tangent table lacks has tangent 0. A tangent that is the same number at
-//! every row is written beside the values, with no join. An earlier step of a program (forward
-//! over reverse) is read from its own dual, already materialized.
+//! every row is written beside the values, with no join. An earlier step of a
+//! program (forward over reverse) is read from its own dual, already
+//! materialized.
 //!
 //! Nothing is recomputed and nothing is saved: values and tangents are
 //! computed together, in one pass. Still, a `MAX`'s attaining rows are
