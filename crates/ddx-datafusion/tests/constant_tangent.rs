@@ -640,3 +640,91 @@ async fn a_table_and_a_number_in_one_select_are_refused() {
     .to_string();
     assert!(e.contains("unless every tangent is a number"), "{e}");
 }
+
+#[tokio::test]
+async fn only_asked_for_pairs_are_computed() {
+    let ctx = SessionContext::new();
+    exec(
+        &ctx,
+        "CREATE TABLE p (i BIGINT, g BIGINT, a DOUBLE, b DOUBLE, c DOUBLE, d DOUBLE) AS VALUES \
+         (0, 0, 1.0, 2.0, 0.5, 1.5), \
+         (1, 0, 2.0, 0.5, 1.5, 0.25), \
+         (2, 1, 0.5, 1.5, 2.0, 1.0)",
+    )
+    .await;
+
+    // 4 distinct expressions each reading all 4 columns, each along 1 direction:
+    // 4 tangents emitted, not 4 * 4 = 16.
+    let wide = "SELECT i, \
+                jvp(sin(a + b + c + d), p.a, 1) AS da, \
+                jvp(cos(a * b + c * d), p.b, 1) AS db, \
+                jvp(exp(a - b + c - d), p.c, 1) AS dc, \
+                jvp(a * b * c * d, p.d, 1) AS dd \
+                FROM p ORDER BY i";
+    let (prepared, _) = ddx_ad::prepare(&mut DataFusion(ctx.clone()), &[wide], &GenericDialect {})
+        .await
+        .unwrap();
+    let primals = prepared.primals();
+    assert_eq!(primals.len(), 1);
+    assert_eq!(primals[0].tangents.len(), 4);
+    assert_eq!(
+        show(&ctx, wide).await,
+        show(
+            &ctx,
+            "WITH x0 AS (SELECT i, jvp(sin(a + b + c + d), p.a, 1) AS da FROM p), \
+                  x1 AS (SELECT i, jvp(cos(a * b + c * d), p.b, 1) AS db FROM p), \
+                  x2 AS (SELECT i, jvp(exp(a - b + c - d), p.c, 1) AS dc FROM p), \
+                  x3 AS (SELECT i, jvp(a * b * c * d, p.d, 1) AS dd FROM p) \
+             SELECT x0.i, x0.da, x1.db, x2.dc, x3.dd \
+             FROM x0 JOIN x1 ON x0.i = x1.i JOIN x2 ON x0.i = x2.i JOIN x3 ON x0.i = x3.i \
+             ORDER BY x0.i"
+        )
+        .await
+    );
+
+    // Grouped aggregate: 2 measures along 2 different directions -> 2 tangents, not 4.
+    let grouped = "SELECT g, \
+                   jvp(SUM(a * b), p.a, 1) AS da, \
+                   jvp(AVG(a + b), p.b, 1) AS db \
+                   FROM p GROUP BY g ORDER BY g";
+    let (prepared, _) =
+        ddx_ad::prepare(&mut DataFusion(ctx.clone()), &[grouped], &GenericDialect {})
+            .await
+            .unwrap();
+    assert_eq!(prepared.primals()[0].tangents.len(), 2);
+    assert_eq!(
+        show(&ctx, grouped).await,
+        show(
+            &ctx,
+            "WITH x0 AS (SELECT g, jvp(SUM(a * b), p.a, 1) AS da FROM p GROUP BY g), \
+                  x1 AS (SELECT g, jvp(AVG(a + b), p.b, 1) AS db FROM p GROUP BY g) \
+             SELECT x0.g, x0.da, x1.db FROM x0 JOIN x1 ON x0.g = x1.g ORDER BY x0.g"
+        )
+        .await
+    );
+
+    // Reused expression: 3 asked-for (expression, direction) pairs -> 3 tangents, not 4.
+    let reused = "SELECT i, sin(a * b) AS y, \
+                  jvp(sin(a * b), p.a, 1) AS da, \
+                  jvp(sin(a * b), p.b, 1) AS db, \
+                  jvp(cos(a * b), p.a, 1) AS ca \
+                  FROM p ORDER BY i";
+    let (prepared, _) =
+        ddx_ad::prepare(&mut DataFusion(ctx.clone()), &[reused], &GenericDialect {})
+            .await
+            .unwrap();
+    assert_eq!(prepared.primals()[0].tangents.len(), 3);
+    assert_eq!(
+        show(&ctx, reused).await,
+        show(
+            &ctx,
+            "WITH x0 AS (SELECT i, sin(a * b) AS y, jvp(sin(a * b), p.a, 1) AS da FROM p), \
+                  x1 AS (SELECT i, jvp(sin(a * b), p.b, 1) AS db FROM p), \
+                  x2 AS (SELECT i, jvp(cos(a * b), p.a, 1) AS ca FROM p) \
+             SELECT x0.i, x0.y, x0.da, x1.db, x2.ca \
+             FROM x0 JOIN x1 ON x0.i = x1.i JOIN x2 ON x0.i = x2.i \
+             ORDER BY x0.i"
+        )
+        .await
+    );
+}

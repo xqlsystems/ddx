@@ -187,6 +187,15 @@ impl<'a> Dualizer<'a> {
     /// with a loop, and each relation's dual built over its input's on the
     /// way back up; only joins and unions recurse.
     pub fn dual(&mut self, rel: &Rel) -> Result<Dual> {
+        self.dual_wanted(rel, None)
+    }
+
+    /// [`Dualizer::dual`], computing only the tangents `wanted` asks for:
+    /// `wanted[c][k]` is whether output column `c`'s tangent along direction
+    /// `k` is needed. Propagated top-down through the outer chain of
+    /// single-input relations so `n` expressions along `n` directions compute
+    /// only the pairs asked for, not all `n²`.
+    pub fn dual_wanted(&mut self, rel: &Rel, wanted: Option<&[Vec<bool>]>) -> Result<Dual> {
         let mut chain: Vec<&RelType> = Vec::new();
         let mut cur = rel;
         let mut d = loop {
@@ -224,17 +233,126 @@ impl<'a> Dualizer<'a> {
             chain.push(kind);
             cur = input(below)?;
         };
-        while let Some(kind) = chain.pop() {
+        let mut direct_wanted = self.chain_wanted(&chain, wanted)?;
+        while let (Some(kind), Some(w)) = (chain.pop(), direct_wanted.pop()) {
             d = match kind {
-                RelType::Project(p) => self.project(p, d)?,
+                RelType::Project(p) => self.project(p, d, w.as_deref())?,
                 RelType::Filter(f) => self.filter(f, d)?,
                 RelType::Sort(s) => self.sort(s, d)?,
                 RelType::Fetch(f) => self.fetch(f, d)?,
-                RelType::Aggregate(a) => self.aggregate(a, d)?,
+                RelType::Aggregate(a) => self.aggregate(a, d, w.as_deref())?,
                 _ => unreachable!("only single-input relations are chained"),
             };
         }
         Ok(d)
+    }
+
+    /// Propagate `wanted` top-down through `chain`, returning for each
+    /// relation its direct-column mask (before its `emit`), or `None` when
+    /// every tangent is computed.
+    fn chain_wanted(
+        &self,
+        chain: &[&RelType],
+        wanted: Option<&[Vec<bool>]>,
+    ) -> Result<Vec<Option<Vec<Vec<bool>>>>> {
+        let mut out_masks = Vec::with_capacity(chain.len());
+        let mut cur = wanted.map(|w| w.to_vec());
+        for &kind in chain {
+            let Some(out) = cur.take() else {
+                out_masks.push(None);
+                continue;
+            };
+            match kind {
+                RelType::Filter(f) => {
+                    let w_in = width(input(&f.input)?)?;
+                    cur = Some(unemit(f.common.as_ref(), w_in, &out, self.directions)?);
+                    out_masks.push(None);
+                }
+                RelType::Sort(s) => {
+                    let w_in = width(input(&s.input)?)?;
+                    cur = Some(unemit(s.common.as_ref(), w_in, &out, self.directions)?);
+                    out_masks.push(None);
+                }
+                RelType::Fetch(f) => {
+                    let w_in = width(input(&f.input)?)?;
+                    cur = Some(unemit(f.common.as_ref(), w_in, &out, self.directions)?);
+                    out_masks.push(None);
+                }
+                RelType::Project(p) => {
+                    let w_in = width(input(&p.input)?)?;
+                    let m = p.expressions.len();
+                    let direct = unemit(p.common.as_ref(), w_in + m, &out, self.directions)?;
+                    let mut next = direct[..w_in].to_vec();
+                    let mut ok = true;
+                    for (i, e) in p.expressions.iter().enumerate() {
+                        if direct[w_in + i].iter().any(|&b| b) {
+                            match fields_of(e) {
+                                Ok(fs) => {
+                                    for f in fs {
+                                        if let Some(row) = next.get_mut(f) {
+                                            for (dst, &src) in row.iter_mut().zip(&direct[w_in + i])
+                                            {
+                                                *dst |= src;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    out_masks.push(Some(direct));
+                    cur = ok.then_some(next);
+                }
+                RelType::Aggregate(a) => {
+                    let groupings = grouping_expressions(a)?;
+                    let g = groupings.len();
+                    let m = a.measures.len();
+                    let w_in = width(input(&a.input)?)?;
+                    let direct = unemit(a.common.as_ref(), g + m, &out, self.directions)?;
+                    let mut next = vec![vec![false; self.directions]; w_in];
+                    let mut ok = true;
+                    let mut mark = |e: &Expression, mask: &[bool]| {
+                        match fields_of(e) {
+                            Ok(fs) => {
+                                for f in fs {
+                                    if let Some(row) = next.get_mut(f) {
+                                        for (dst, &src) in row.iter_mut().zip(mask) {
+                                            *dst |= src;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => ok = false,
+                        }
+                    };
+                    for (i, grp) in groupings.iter().enumerate() {
+                        if direct[i].iter().any(|&b| b) {
+                            mark(grp, &direct[i]);
+                        }
+                    }
+                    for (i, meas) in a.measures.iter().enumerate() {
+                        if direct[g + i].iter().any(|&b| b) {
+                            if let Some(f) = &meas.measure {
+                                for arg in value_args(&f.arguments) {
+                                    mark(arg, &direct[g + i]);
+                                }
+                            }
+                            if let Some(filter) = &meas.filter {
+                                mark(filter, &direct[g + i]);
+                            }
+                        }
+                    }
+                    out_masks.push(Some(direct));
+                    cur = ok.then_some(next);
+                }
+                _ => unreachable!("only single-input relations are chained"),
+            }
+        }
+        Ok(out_masks)
     }
 
     /// `tan`, NULL where `value` is NULL and 0 where it is NULL beside a
@@ -719,7 +837,12 @@ impl<'a> Dualizer<'a> {
         }
     }
 
-    fn project(&mut self, p: &ProjectRel, d: Dual) -> Result<Dual> {
+    fn project(
+        &mut self,
+        p: &ProjectRel,
+        d: Dual,
+        wanted: Option<&[Vec<bool>]>,
+    ) -> Result<Dual> {
         let w_in = d.width;
         let big = d.rel_width();
         let m = p.expressions.len();
@@ -737,6 +860,10 @@ impl<'a> Dualizer<'a> {
                 _ => self.jitters(e, &d.jitters),
             });
             for (k, tans) in d.tans.iter().enumerate() {
+                if !wanted.is_none_or(|w| w[w_in + i][k]) {
+                    expr_tans[k].push(Tan::Zero);
+                    continue;
+                }
                 let tan = if let Some(c) = as_field(e) {
                     // A bare reference is its column, tangent and all.
                     tans.get(c).cloned().unwrap_or(Tan::Zero)
@@ -1034,7 +1161,12 @@ impl<'a> Dualizer<'a> {
         )
     }
 
-    fn aggregate(&mut self, a: &AggregateRel, d: Dual) -> Result<Dual> {
+    fn aggregate(
+        &mut self,
+        a: &AggregateRel,
+        d: Dual,
+        wanted: Option<&[Vec<bool>]>,
+    ) -> Result<Dual> {
         let groupings: Vec<Expression> = grouping_expressions(a)?.into_iter().cloned().collect();
         let g = groupings.len();
         let mut tans: Vec<Vec<Tan>> = vec![Vec::new(); d.tans.len()];
@@ -1042,9 +1174,13 @@ impl<'a> Dualizer<'a> {
             .iter()
             .map(|k| self.jitters(k, &d.jitters))
             .collect();
-        for (out, along) in tans.iter_mut().zip(&d.tans) {
+        for (dir, (out, along)) in tans.iter_mut().zip(&d.tans).enumerate() {
             let varied = |f: usize| along.get(f).is_some_and(Tan::varied);
-            for k in &groupings {
+            for (i, k) in groupings.iter().enumerate() {
+                if !wanted.is_none_or(|w| w[i][dir]) {
+                    out.push(Tan::Zero);
+                    continue;
+                }
                 out.push(if depends(self.functions, k, &varied)? {
                     Tan::Refused(AdError::NotImplemented(
                         "a tangent through a GROUP BY key: the aggregate groups by a value that \
@@ -1064,9 +1200,13 @@ impl<'a> Dualizer<'a> {
         let mut tangent_measures = Vec::new();
         let base = d.rel_width();
         let m = a.measures.len();
-        for measure in &a.measures {
+        for (i, measure) in a.measures.iter().enumerate() {
             jitters.push(self.measure_jitters(measure, &d.jitters));
-            for (out, along) in tans.iter_mut().zip(&d.tans) {
+            for (dir, (out, along)) in tans.iter_mut().zip(&d.tans).enumerate() {
+                if !wanted.is_none_or(|w| w[g + i][dir]) {
+                    out.push(Tan::Zero);
+                    continue;
+                }
                 let tan = self.measure(measure, &groupings, along, &d.jitters, base, &mut windows);
                 out.push(match tan {
                     Ok(Some(tm)) => {
@@ -1449,6 +1589,26 @@ fn substitute(e: &Expression, args: &[&Expression]) -> Expression {
         }
     });
     out
+}
+
+/// Map `out_wanted` (per output column, per direction) back through
+/// `common`'s emit to the relation's `direct_width` direct columns.
+fn unemit(
+    common: Option<&RelCommon>,
+    direct_width: usize,
+    out_wanted: &[Vec<bool>],
+    directions: usize,
+) -> Result<Vec<Vec<bool>>> {
+    let mapping = apply_emit(common, (0..direct_width).collect())?;
+    let mut direct = vec![vec![false; directions]; direct_width];
+    for (out_col, &direct_col) in mapping.iter().enumerate() {
+        if let Some(w) = out_wanted.get(out_col) {
+            for (dst, &needed) in direct[direct_col].iter_mut().zip(w) {
+                *dst |= needed;
+            }
+        }
+    }
+    Ok(direct)
 }
 
 /// Whether a cast is to a floating-point type, whose derivative is 1; a cast

@@ -89,6 +89,15 @@ pub fn jvp<D: Differentiable + ?Sized>(of: &D, wrt: &[ColumnRef]) -> Result<Forw
     jvp_with(of, wrt, &Options::new())
 }
 
+/// Which output column's tangent a `jvp` call asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Want {
+    /// The column with this name (`Site::Tangent::hidden`).
+    Named(String),
+    /// The column `column` from the end (`Reuse::column`, 1-based).
+    FromEnd(usize),
+}
+
 /// [`jvp`] with [`Options`]: a caller's `ddx-core` engine, for custom scalar
 /// rules, or a fixed namespace. [`Options::restrict`] is refused: a jvp
 /// computes every row's tangent.
@@ -97,7 +106,7 @@ pub fn jvp_with<D: Differentiable + ?Sized>(
     wrt: &[ColumnRef],
     options: &Options,
 ) -> Result<ForwardProgram> {
-    let program = jvp_along(of, &[(wrt, None)], options)?;
+    let program = jvp_along(of, &[(wrt, None)], None, options)?;
     // Its caller reads every output's tangent.
     match std::iter::once(&program.value)
         .chain(&program.gradients)
@@ -115,12 +124,15 @@ pub fn jvp_with<D: Differentiable + ?Sized>(
 ///
 /// Numbers are written into the plan, so the program has no tangent table to
 /// register, join or check, and reads the query's tables once however many
-/// directions there are. [`Tangent`] says which direction each tangent is
-/// along, in the order of `along`. A tangent ddx cannot give is recorded, not
-/// an error ([`OutputTable::refused`]): the calls may not ask for it.
+/// directions there are. When `wanted` is given, only those `(column,
+/// direction)` pairs are computed for the output. [`Tangent`] says which
+/// direction each tangent is along, in the order of `along`. A tangent ddx
+/// cannot give is recorded, not an error ([`OutputTable::refused`]): the
+/// calls may not ask for it.
 pub(crate) fn jvp_along<D: Differentiable + ?Sized>(
     of: &D,
     along: &[(&[ColumnRef], Option<f64>)],
+    wanted: Option<&[(Want, usize)]>,
     options: &Options,
 ) -> Result<ForwardProgram> {
     let along = along
@@ -129,13 +141,18 @@ pub(crate) fn jvp_along<D: Differentiable + ?Sized>(
         .collect::<Result<_>>()?;
     options.refuse_restrict("jvp")?;
     match of.subject() {
-        Subject::Query(plan) => jvp_of_query(plan, along, options),
-        Subject::Program(parts) => jvp_of_steps(&parts, along, options),
+        Subject::Query(plan) => jvp_of_query(plan, along, wanted, options),
+        Subject::Program(parts) => jvp_of_steps(&parts, along, wanted, options),
     }
 }
 
 /// [`jvp`] of a query.
-fn jvp_of_query(plan: &Plan, along: Vec<Along>, options: &Options) -> Result<ForwardProgram> {
+fn jvp_of_query(
+    plan: &Plan,
+    along: Vec<Along>,
+    wanted: Option<&[(Want, usize)]>,
+    options: &Options,
+) -> Result<ForwardProgram> {
     // Before the plan is split at the relations it shares, which may be
     // window relations.
     let plan = &*in_read_form(plan);
@@ -150,12 +167,12 @@ fn jvp_of_query(plan: &Plan, along: Vec<Along>, options: &Options) -> Result<For
     // that every reader reads with its tangents, as a program's steps are;
     // then the root.
     let mut dp = match dag_steps(plan, &namespace, &name)? {
-        None => dual_plan(plan, &ddx, &functions, ext, &mut sources)?,
+        None => dual_plan(plan, &ddx, &functions, ext, &mut sources, wanted)?,
         Some(mut dag) => {
             let root = dag.pop().expect("the root's step");
             for step in dag {
                 let primal = plan_of(step.rel, step.columns, &ext);
-                let mut dp = dual_plan(&primal, &ddx, &functions, ext, &mut sources)?;
+                let mut dp = dual_plan(&primal, &ddx, &functions, ext, &mut sources, None)?;
                 sources
                     .steps
                     .insert(step.name.clone(), dp.source(step.name.clone()));
@@ -166,7 +183,7 @@ fn jvp_of_query(plan: &Plan, along: Vec<Along>, options: &Options) -> Result<For
                 ext = dp.ext;
             }
             let primal = plan_of(root.rel, root.columns, &ext);
-            dual_plan(&primal, &ddx, &functions, ext, &mut sources)?
+            dual_plan(&primal, &ddx, &functions, ext, &mut sources, wanted)?
         }
     };
     sources.check_every_wrt_was_read()?;
@@ -189,7 +206,12 @@ fn jvp_of_query(plan: &Plan, along: Vec<Along>, options: &Options) -> Result<For
 }
 
 /// [`jvp`] of a program's steps, of either kind.
-fn jvp_of_steps(parts: &Parts, along: Vec<Along>, options: &Options) -> Result<ForwardProgram> {
+fn jvp_of_steps(
+    parts: &Parts,
+    along: Vec<Along>,
+    wanted: Option<&[(Want, usize)]>,
+    options: &Options,
+) -> Result<ForwardProgram> {
     let namespace = options.namespace_or_new()?;
     let ddx = options.ddx_or_default();
     let old = parts.namespace()?;
@@ -210,15 +232,16 @@ fn jvp_of_steps(parts: &Parts, along: Vec<Along>, options: &Options) -> Result<F
     // Only the value's and the gradients' tangents are outputs; an
     // intermediate step's refused tangent matters only if a later step reads
     // it, which refuses then.
-    let wanted: HashMap<&str, &Of> = std::iter::once(parts.value)
+    let outputs_wanted: HashMap<&str, &Of> = std::iter::once(parts.value)
         .chain(parts.gradients)
         .map(|o| (o.step.as_str(), &o.of))
         .collect();
     let mut outputs: HashMap<String, OutputTable> = HashMap::new();
     for step in &parts.steps {
-        let mut dp = dual_plan(&step.plan, &ddx, &functions, ext, &mut sources)?;
+        let step_wanted = (step.name == parts.value.step).then_some(wanted).flatten();
+        let mut dp = dual_plan(&step.plan, &ddx, &functions, ext, &mut sources, step_wanted)?;
         let name = rename(&step.name)?;
-        if let Some(&of) = wanted.get(step.name.as_str()) {
+        if let Some(&of) = outputs_wanted.get(step.name.as_str()) {
             outputs.insert(step.name.clone(), output_of(&name, of.clone(), &dp));
         }
         sources
@@ -290,14 +313,39 @@ fn dual_plan(
     functions: &Functions,
     ext: Extensions,
     sources: &mut Sources,
+    wanted: Option<&[(Want, usize)]>,
 ) -> Result<DualPlan> {
     let plan = &*in_read_form(plan);
     let (root, names) = checked_root(plan)?;
     let root = inline_references(root, &plan.relations)?;
     let directions = sources.along.len();
+    let mask = wanted.map(|wanted| {
+        let mut m = vec![vec![false; directions]; names.len()];
+        for (col, dir) in wanted {
+            let idx = match col {
+                Want::Named(name) => names.iter().position(|n| n == name),
+                Want::FromEnd(from_end) => names.len().checked_sub(*from_end),
+            };
+            if let Some(i) = idx {
+                if *dir < directions {
+                    m[i][*dir] = true;
+                }
+            }
+        }
+        m
+    });
     let mut source = |n: &[String], s: Option<&NamedStruct>| sources.source(n, s);
     let mut dz = Dualizer::with_extensions(ddx, functions, ext, directions, &mut source);
-    let d = dz.dual(&root)?;
+    let mut d = dz.dual_wanted(&root, mask.as_deref())?;
+    if let Some(mask) = &mask {
+        for (k, dir_tans) in d.tans.iter_mut().enumerate() {
+            for (c, t) in dir_tans.iter_mut().enumerate() {
+                if !mask.get(c).and_then(|m| m.get(k)).copied().unwrap_or(false) {
+                    *t = Tan::Zero;
+                }
+            }
+        }
+    }
     let big = d.rel_width();
     let mut exprs = Vec::new();
     let mut columns = names.clone();

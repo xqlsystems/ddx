@@ -1418,10 +1418,9 @@ an entry of its own, cross join the rows with a direction id and push a one-hot
 table forward. The `SELECT`'s calls are one program.
 Each relation's dual carries a tangent per direction beside values it computes
 once, so the query's tables are read, joined and grouped once however many
-there are. Every column of the `SELECT` gets a tangent along every direction,
-asked for or not, so `n` different expressions along `n` columns compute `n²`,
-and the engine plans them all: from about 8, a `SELECT` each can be faster, and
-at 24 far faster. One that ddx cannot give is refused only if a call asks for
+there are. In the outer chain of projections, filters, sorts and aggregates,
+only the `(expression, direction)` pairs the calls ask for are differentiated
+and emitted. One that ddx cannot give is refused only if a call asks for
 it, and a `SELECT DISTINCT` with a `jvp` is refused, since it would compare the
 expressions, not their tangents.
 

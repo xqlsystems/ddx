@@ -13,6 +13,7 @@ use super::find::{same_column, Call, Calls, Derivative, Site, Transform};
 use super::rewrite::{quote, Answer};
 use crate::compose::{After, Differentiable, Subject};
 use crate::error::{AdError, Result};
+use crate::jvp::Want;
 use crate::program::Options;
 use crate::relation::{table_matches, ColumnRef};
 use crate::tables::OutputTable;
@@ -44,6 +45,9 @@ struct Planned {
     /// For `jvp` along numbers, every direction a call of it asks for, each
     /// once, in the order the program takes them; else empty.
     along: Vec<(Vec<ColumnRef>, f64)>,
+    /// For `jvp` along numbers, each `(column, direction)` pair a call asks
+    /// for, so the program computes only those tangents.
+    wanted: Vec<(Want, usize)>,
     /// Rows of a `wrt` table's gradient the calls read, where they all say
     /// (see [`Call::pushdown`]).
     pushdown: Vec<Restriction>,
@@ -131,13 +135,14 @@ impl Derivatives {
         let tree = p.query.rewrite_query(&self.planned, &self.built)?;
         Ok(Some(Job {
             index,
-            // The numbers are written into the program, so they are part of
-            // what it is kept under.
+            // The numbers and requested pairs are written into the program, so
+            // they are part of what it is kept under.
             derivative: format!(
-                "{} {:?} {:?}",
+                "{} {:?} {:?} {:?}",
                 p.derivative.transform().name(),
                 p.derivative.wrt(),
-                p.along
+                p.along,
+                p.wanted
             ),
             query: match &tree {
                 Some(t) => t.to_string(),
@@ -298,10 +303,13 @@ fn build<D: Differentiable + ?Sized>(
                 .iter()
                 .map(|(wrt, number)| (&wrt[..], Some(*number)))
                 .collect();
-            if along.is_empty() {
+            let wanted = if along.is_empty() {
                 along.push((wrt, None));
-            }
-            Box::new(crate::jvp::jvp_along(of, &along, options)?)
+                None
+            } else {
+                Some(&planned.wanted[..])
+            };
+            Box::new(crate::jvp::jvp_along(of, &along, wanted, options)?)
         }
     })
 }
@@ -328,6 +336,7 @@ impl Planned {
                 planned.push(Planned {
                     derivative,
                     along: Vec::new(),
+                    wanted: Vec::new(),
                     pushdown: Vec::new(),
                     query,
                     seed,
@@ -342,9 +351,22 @@ impl Planned {
             }
         }
         if let Some(number) = call.derivative.number() {
-            if planned[j].direction(&call.derivative).is_none() {
-                let wrt = call.derivative.wrt().to_vec();
-                planned[j].along.push((wrt, number));
+            let dir = match planned[j].direction(&call.derivative) {
+                Some(d) => d,
+                None => {
+                    let wrt = call.derivative.wrt().to_vec();
+                    planned[j].along.push((wrt, number));
+                    planned[j].along.len() - 1
+                }
+            };
+            if let Site::Tangent { hidden, reuse, .. } = &call.site {
+                let col = match reuse {
+                    Some(r) => Want::FromEnd(r.column),
+                    None => Want::Named(hidden.clone()),
+                };
+                if !planned[j].wanted.iter().any(|w| w == &(col.clone(), dir)) {
+                    planned[j].wanted.push((col, dir));
+                }
             }
         }
         Ok(j)
