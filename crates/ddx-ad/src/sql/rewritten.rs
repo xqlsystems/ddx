@@ -26,7 +26,8 @@ pub struct Rewritten {
     /// Each statement, its calls replaced by reads of what their programs
     /// computed; a statement with no call as it was.
     pub statements: Vec<String>,
-    /// The tables the programs left (values and gradients) and the
+    /// The tables the programs left (gradients, a `jvp`'s value with its
+    /// tangents, and the values [`crate::Prepared::primals`] reads) and the
     /// cotangents and tangents registered for them.
     pub tables: Vec<String>,
     /// The programs that wrote them, to keep once they are dropped.

@@ -699,6 +699,40 @@ fn substrait_type(t: &DataType) -> Result<Type> {
     Ok(Type { kind: Some(kind) })
 }
 
+/// The column `x` and the constant `k` for which `e` is `k·x` plus a constant,
+/// computed by arithmetic with numbers alone, so NULL exactly where `x` is:
+/// `-x`, `x / 2`, `1 - 0.5 * x`.
+pub(crate) fn linear(functions: &Functions, e: &Expression) -> Option<(usize, f64)> {
+    if let Some(x) = as_field(e) {
+        return Some((x, 1.0));
+    }
+    let number = |e: &Expression| fold(functions, e).map(|(v, _)| v);
+    let (of, by) = match e.rex_type.as_ref()? {
+        RexType::Cast(c) if matches!(c.r#type.as_ref()?.kind, Some(Kind::Fp64(_))) => {
+            (c.input.as_deref()?, 1.0)
+        }
+        RexType::ScalarFunction(f) => {
+            let args = scalar_args(f).ok()?;
+            match (functions.name(f.function_reference).ok()?, &args[..]) {
+                ("negate" | "negative", [a]) => (*a, -1.0),
+                ("add" | "subtract", [a, b]) if number(b).is_some() => (*a, 1.0),
+                ("add", [a, b]) => number(a).map(|_| (*b, 1.0))?,
+                ("subtract", [a, b]) => number(a).map(|_| (*b, -1.0))?,
+                ("multiply", [a, b]) => match number(b) {
+                    Some(k) => (*a, k),
+                    None => (*b, number(a)?),
+                },
+                ("divide", [a, b]) => (*a, 1.0 / number(b)?),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let (x, k) = linear(functions, of)?;
+    let k = k * by;
+    (k.is_finite() && k != 0.0).then_some((x, k))
+}
+
 /// `sqlparser` → Substrait, for the derivatives `ddx-core` returns.
 struct FromSql<'a> {
     placeholders: &'a [Expression],

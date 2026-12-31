@@ -907,18 +907,25 @@ fn _rewrite(
 /// `_rewrite`, once, keeping what ran to run again (`ddx_ad::prepare`):
 /// returns the `_Prepared`, then what `_rewrite` returns. Every program is
 /// built, and none kept in a `Programs`, so `plan_key` is never asked.
+/// Without `primals`, no run computes the values they read.
 #[pyfunction]
-#[pyo3(signature = (backend, statements, dialect = "datafusion"))]
+#[pyo3(signature = (backend, statements, dialect = "datafusion", primals = true))]
 fn _prepare(
     backend: Bound<'_, PyAny>,
     statements: Vec<String>,
     dialect: &str,
+    primals: bool,
 ) -> PyResult<(Prepared, Vec<String>, Vec<String>, Release)> {
     let parser = parser_for(dialect)?;
     let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
     let mut backend = PyBackend(backend.unbind());
-    let (prepared, out) =
-        now(ddx_ad::prepare(&mut backend, &refs, parser.as_ref())).map_err(run_err)?;
+    let (prepared, out) = now(ddx_ad::prepare_with(
+        &mut backend,
+        &refs,
+        parser.as_ref(),
+        primals,
+    ))
+    .map_err(run_err)?;
     let (statements, tables, release) = Release::of(out, None);
     Ok((Prepared(prepared), statements, tables, release))
 }

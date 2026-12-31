@@ -583,7 +583,7 @@ def prepare(con: "duckdb.DuckDBPyConnection", statements: Sequence[str]) -> Call
     changes, or a table is made that shadows another, prepares them
     again."""
     backend = _backend(con)
-    prepared = Prepared(backend, statements, "duckdb")
+    prepared = Prepared(backend, statements, "duckdb", primals=False)
     lock = threading.Lock()
 
     def run() -> list:

@@ -982,6 +982,17 @@ column, as `jax.grad` requires a scalar; anything else is an error that points
 at `vjp`. `vjp` reads the cotangent from a table the caller supplies, the
 program's one input table, keyed like the output.
 
+A NULL loss moves with nothing, so its seed is NULL rather than 1, which takes
+the loss to know. A loss that is one ungrouped aggregate is NULL only if none
+of its rows counts, and a row that does not count gets no gradient, so its rows
+are seeded with 1 and the backward pass does not read it. So is one that is
+`k` times an aggregate plus a constant (`-AVG(…)`, `SUM(…) / 2`), with `k`.
+(`vjp` could do the same with its cotangent; for now it reads the output.) The
+program still computes the loss, as its value, except where nothing reads that:
+a `grad` or `vjp` in a SQL statement (§4.8) leaves out the value, and whatever
+only the value needed. `prepare` keeps it, for `primals()`, unless its caller
+has no use for them, as the adapters' own `prepare`s do not.
+
 **Dims and values.** A gradient has the shape of what it is taken with
 respect to, and ddx's version of shape is the XQL model (§1). A relation's
 columns are **dims**, coordinates that identify a row and are never

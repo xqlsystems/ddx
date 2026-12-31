@@ -40,3 +40,17 @@ def test_primals_are_readable_until_release_and_follow_the_rows():
         # Released: the primal's table is gone.
         with pytest.raises(ValueError, match="_value' not found"):
             ctx.sql(query).collect()
+
+
+def test_statements_prepared_without_primals_compute_no_loss():
+    ctx = datafusion.SessionContext()
+    ad.register_stop_gradient(ctx)
+    _register(ctx, [2.0, 3.0])
+    sql = "WITH loss AS (SELECT SUM(val * val) AS l FROM w) SELECT i, grad(loss, val) AS g FROM w ORDER BY i"
+    prepared = ddxdb.prepare(ad.DataFusionBackend(ctx), [sql], primals=False)
+    for _ in range(2):
+        with prepared.run() as run:
+            assert ctx.sql(run.statements[0]).to_arrow_table().to_pydict() == {"i": [0, 1], "g": [4.0, 6.0]}
+            assert not any("_value" in t for t in run.tables)
+        with pytest.raises(RuntimeError, match="primals=False"):
+            _ = prepared.primals

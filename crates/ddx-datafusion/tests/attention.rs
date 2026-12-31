@@ -97,7 +97,8 @@ async fn a_cte_read_twice_is_saved_once() {
         let g = ddx_ad::Forward::new(&plan, &[ColumnRef::new("x", "val")]).unwrap();
         assert_eq!(g.saved.len(), 8, "optimized: {optimized}");
         let program = ddx_ad::grad(&plan, &[ColumnRef::new("x", "val")]).unwrap();
-        assert_eq!(program.forward_steps.len(), 8 + 1);
+        // The loss is part of the value's step, the only one that reads it.
+        assert_eq!(program.forward_steps.len(), 7 + 1);
     }
 }
 

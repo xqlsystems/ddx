@@ -95,6 +95,15 @@ struct Gathered {
     functions: Vec<(Expression, Vec<Rel>)>,
 }
 
+/// A saved aggregate's cotangent.
+pub(crate) enum Cotangent {
+    /// A read of it: the aggregate's dims, then a column per output that has
+    /// one.
+    Rel(Box<Rel>),
+    /// The same number for each, of an aggregate with no dims.
+    Constant(f64),
+}
+
 impl<'a> Transposer<'a> {
     pub fn new(f: &'a Forward, ddx: &'a Ddx) -> Self {
         Transposer {
@@ -112,9 +121,8 @@ impl<'a> Transposer<'a> {
     /// in `cols` (the output columns that have a cotangent), then the
     /// transpose of the region beneath it.
     ///
-    /// `cotangent` reads the aggregate's cotangent: its dims, then one column
-    /// per entry of `cols`.
-    pub fn saved(&mut self, n: usize, cols: &[usize], cotangent: Rel) -> Result<()> {
+    /// `cotangent` has one column per entry of `cols`.
+    pub fn saved(&mut self, n: usize, cols: &[usize], cotangent: Cotangent) -> Result<()> {
         let saved = &self.f.saved[n];
         let width = saved.input.defs.len();
         let dims = saved.dims();
@@ -147,14 +155,17 @@ impl<'a> Transposer<'a> {
             args.push(arg);
         }
         // A contraction's transpose needs no rebuilt join (see
-        // `crate::contraction`).
-        if let ([(r, i)], [arg]) = (&reductions[..], &args[..]) {
+        // `crate::contraction`). It is of a grouped aggregate, so its
+        // cotangent is a relation.
+        if let ([(r, i)], [arg], Cotangent::Rel(cotangent)) =
+            (&reductions[..], &args[..], &cotangent)
+        {
             if r.form
                 == (Linear {
                     extreme: None,
                     shared: false,
                 })
-                && self.contraction(n, arg, cols[*i], &cotangent, *i)?
+                && self.contraction(n, arg, cols[*i], cotangent, *i)?
             {
                 return Ok(());
             }
@@ -186,10 +197,17 @@ impl<'a> Transposer<'a> {
         // broadcast every reduce rule starts from.
         let cotangent_at = next + dims.len();
         let key_positions: Vec<usize> = (0..dims.len()).collect();
-        let base = self.join_on(rel, cotangent, keys, &key_positions, next, JoinType::Inner)?;
+        let (base, constant) = match cotangent {
+            Cotangent::Rel(c) => (
+                self.join_on(rel, *c, keys, &key_positions, next, JoinType::Inner)?,
+                None,
+            ),
+            Cotangent::Constant(k) => (rel, Some(k)),
+        };
         let mut seeds = Vec::new();
         for (r, &(_, i)) in counted.iter().zip(&reductions) {
-            seeds.push((r.arg, self.seed(r, field(cotangent_at + i))));
+            let cotangent = constant.map_or_else(|| field(cotangent_at + i), lit_f64);
+            seeds.push((r.arg, self.seed(r, cotangent)));
         }
         self.region(&region, base, seeds)
     }
@@ -288,9 +306,17 @@ impl<'a> Transposer<'a> {
     /// NULL, so nothing in that row moves the loss: its cotangent is NULL,
     /// not the group's, or the row's other inputs (the `p` of `SUM(p + q)`
     /// where `q` is NULL) would get gradient through it.
+    ///
+    /// Written with the NULL in the `ELSE`: where the argument and the seed
+    /// can't be NULL (`ln(x)` of a NOT NULL `x`, a constant), DataFusion's
+    /// logical and physical plans disagree on whether `CASE WHEN … IS NULL
+    /// THEN NULL ELSE …` can, and it refuses to run the step.
     pub(crate) fn skips_null(&mut self, arg: usize, seed: Expression) -> Expression {
-        let is_null = self.ext.anchor(Function::IsNull);
-        if_then(vec![(call(is_null, vec![field(arg)]), null_f64())], seed)
+        let is_not_null = self.ext.anchor(Function::IsNotNull);
+        if_then(
+            vec![(call(is_not_null, vec![field(arg)]), seed)],
+            null_f64(),
+        )
     }
 
     /// The dims of the inputs beneath a window, as columns of `beneath`:

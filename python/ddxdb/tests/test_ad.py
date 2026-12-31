@@ -1026,11 +1026,16 @@ def test_a_later_prepared_call_asks_the_backend_only_to_run_plans(ad, ctx, monke
             return _original(self, *args)
 
         monkeypatch.setattr(ad.DataFusionBackend, method, spy)
-    step = ad.prepare(ctx, ["WITH loss AS (SELECT SUM(val * val) AS l FROM m) SELECT i, grad(loss, val) FROM w"])
-    assert pairs(step()[0]) == [(0, 2.0), (1, -4.0), (2, 1.0)]
+    # Two of the backward steps read `s`, so it is a step, whose schema the
+    # first run asks for.
+    loss = "s AS (SELECT SUM(val * val) AS s FROM m), loss AS (SELECT SUM(m.val / s.s) AS l FROM m CROSS JOIN s)"
+    step = ad.prepare(ctx, [f"WITH {loss} SELECT i, grad(loss, val) FROM w"])
+    # l = -0.5 / 5.25, so ∂l/∂val = 1 / s - 2 val · (-0.5) / s².
+    want = pytest.approx({i: 1 / 5.25 + v / 5.25**2 for i, v in enumerate([1.0, -2.0, 0.5])})
+    assert dict(pairs(step()[0])) == want
     assert {"plan_sql", "view_sql", "select_all"} <= set(asked) and "plan_key" not in asked
     asked.clear()
-    assert pairs(step()[0]) == [(0, 2.0), (1, -4.0), (2, 1.0)]
+    assert dict(pairs(step()[0])) == want
     assert set(asked) <= {"session_key", "returns_rows", "materialize"}, asked
 
 
