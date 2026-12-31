@@ -140,10 +140,19 @@ pub(crate) fn jvp_along<D: Differentiable + ?Sized>(
         .map(|&(wrt, number)| Along::new(wrt, number))
         .collect::<Result<_>>()?;
     options.refuse_restrict("jvp")?;
-    match of.subject() {
-        Subject::Query(plan) => jvp_of_query(plan, along, wanted, options),
-        Subject::Program(parts) => jvp_of_steps(&parts, along, wanted, options),
+    let program = match of.subject() {
+        Subject::Query(plan) => jvp_of_query(plan, along, wanted, options)?,
+        Subject::Program(parts) => jvp_of_steps(&parts, along, wanted, options)?,
+    };
+    // When `wanted` is given, every recorded refusal belongs to a requested
+    // `(column, direction)` pair; fail now so callers do not execute or cache
+    // a program that would deterministically fail at rewrite time.
+    if wanted.is_some() {
+        if let Some((_, _, why)) = program.value.refused.first() {
+            return Err(why.clone());
+        }
     }
+    Ok(program)
 }
 
 /// [`jvp`] of a query.
@@ -190,7 +199,7 @@ fn jvp_of_query(
     // An output no wrt column moves has no tangent column: its tangent is
     // 0, as `jax.jvp` of a constant function returns a zero tangent.
     let value = output_of(&name, Of::Output, &dp);
-    let (inputs, checks) = sources.inputs(&mut dp.ext, Vec::new());
+    let (inputs, checks) = sources.inputs(&mut dp.ext);
     steps.push(Step {
         name,
         plan: Unbound(dp.plan),
@@ -265,7 +274,7 @@ fn jvp_of_steps(
         .iter()
         .map(|g| take(&g.step))
         .collect::<Result<Vec<_>>>()?;
-    let (mut inputs, mut checks) = sources.inputs(&mut ext, Vec::new());
+    let (mut inputs, mut checks) = sources.inputs(&mut ext);
     parts.carry(&mut inputs, &mut checks);
     crate::opt::steps(&mut steps);
     Ok(ForwardProgram {
@@ -319,24 +328,44 @@ fn dual_plan(
     let (root, names) = checked_root(plan)?;
     let root = inline_references(root, &plan.relations)?;
     let directions = sources.along.len();
-    let mask = wanted.map(|wanted| {
-        let mut m = vec![vec![false; directions]; names.len()];
-        for (col, dir) in wanted {
-            let idx = match col {
-                Want::Named(name) => names.iter().position(|n| n == name),
-                Want::FromEnd(from_end) => names.len().checked_sub(*from_end),
-            };
-            if let Some(i) = idx {
-                if *dir < directions {
-                    m[i][*dir] = true;
+    let mask = match wanted {
+        None => None,
+        Some(wanted) => {
+            let mut m = vec![vec![false; directions]; names.len()];
+            for (col, dir) in wanted {
+                let idx = match col {
+                    Want::Named(name) => names.iter().position(|n| n == name).ok_or_else(|| {
+                        AdError::Internal(format!("no output column `{name}` in jvp plan"))
+                    })?,
+                    Want::FromEnd(from_end) => {
+                        let valid = *from_end > 0 && *from_end <= names.len();
+                        if !valid {
+                            return Err(AdError::Internal(format!(
+                                "jvp output column {from_end} from end out of range (width {})",
+                                names.len()
+                            )));
+                        }
+                        names.len() - *from_end
+                    }
+                };
+                if *dir >= directions {
+                    return Err(AdError::Internal(format!(
+                        "jvp direction {dir} out of range ({directions} directions)"
+                    )));
                 }
+                m[idx][*dir] = true;
             }
+            Some(m)
         }
-        m
-    });
+    };
     let mut source = |n: &[String], s: Option<&NamedStruct>| sources.source(n, s);
     let mut dz = Dualizer::with_extensions(ddx, functions, ext, directions, &mut source);
     let mut d = dz.dual_wanted(&root, mask.as_deref())?;
+    // Capture `d.rel`'s actual output width BEFORE clearing unwanted entries
+    // in `d.tans`: `dual_wanted` only prunes the outer single-input chain, so
+    // a root `Read`/`Join`/`Cross`/`Set` (or pass-through `Project` input)
+    // still carries unrequested tangent columns in `d.rel`.
+    let big = d.rel_width();
     if let Some(mask) = &mask {
         for (k, dir_tans) in d.tans.iter_mut().enumerate() {
             for (c, t) in dir_tans.iter_mut().enumerate() {
@@ -346,7 +375,6 @@ fn dual_plan(
             }
         }
     }
-    let big = d.rel_width();
     let mut exprs = Vec::new();
     let mut columns = names.clone();
     let all: Vec<usize> = (0..d.width).collect();
@@ -503,15 +531,12 @@ impl<'a> Sources<'a> {
             .try_for_each(|a| check_every_wrt_was_read(a.wrt, &self.seen, &a.tables))
     }
 
-    /// The tangent tables to register, and the checks to run first:
-    /// `checks`, then each `wrt` table's dims check and each tangent
-    /// table's, once each. Along a number there are neither: the checks are
-    /// for the join to a tangent table, and no table is joined.
-    fn inputs(
-        &self,
-        ext: &mut Extensions,
-        mut checks: Vec<Check>,
-    ) -> (Vec<InputTable>, Vec<Check>) {
+    /// The tangent tables to register, and the checks to run first: each `wrt`
+    /// table's dims check and each tangent table's, once each. Along a number
+    /// there are neither: the checks are for the join to a tangent table, and
+    /// no table is joined.
+    fn inputs(&self, ext: &mut Extensions) -> (Vec<InputTable>, Vec<Check>) {
+        let mut checks: Vec<Check> = Vec::new();
         let tables: Vec<(usize, &Table)> = self
             .along
             .iter()

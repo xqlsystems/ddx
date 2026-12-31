@@ -264,19 +264,15 @@ impl<'a> Dualizer<'a> {
                 continue;
             };
             match kind {
-                RelType::Filter(f) => {
-                    let w_in = width(input(&f.input)?)?;
-                    cur = Some(unemit(f.common.as_ref(), w_in, &out, self.directions)?);
-                    out_masks.push(None);
-                }
-                RelType::Sort(s) => {
-                    let w_in = width(input(&s.input)?)?;
-                    cur = Some(unemit(s.common.as_ref(), w_in, &out, self.directions)?);
-                    out_masks.push(None);
-                }
-                RelType::Fetch(f) => {
-                    let w_in = width(input(&f.input)?)?;
-                    cur = Some(unemit(f.common.as_ref(), w_in, &out, self.directions)?);
+                RelType::Filter(_) | RelType::Sort(_) | RelType::Fetch(_) => {
+                    let (common, below) = match kind {
+                        RelType::Filter(f) => (f.common.as_ref(), &f.input),
+                        RelType::Sort(s) => (s.common.as_ref(), &s.input),
+                        RelType::Fetch(f) => (f.common.as_ref(), &f.input),
+                        _ => unreachable!(),
+                    };
+                    let w_in = width(input(below)?)?;
+                    cur = Some(unemit(common, w_in, &out, self.directions)?);
                     out_masks.push(None);
                 }
                 RelType::Project(p) => {
@@ -286,23 +282,14 @@ impl<'a> Dualizer<'a> {
                     let mut next = direct[..w_in].to_vec();
                     let mut ok = true;
                     for (i, e) in p.expressions.iter().enumerate() {
-                        if direct[w_in + i].iter().any(|&b| b) {
-                            match fields_of(e) {
-                                Ok(fs) => {
-                                    for f in fs {
-                                        if let Some(row) = next.get_mut(f) {
-                                            for (dst, &src) in row.iter_mut().zip(&direct[w_in + i])
-                                            {
-                                                *dst |= src;
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
+                        if direct[w_in + i].iter().any(|&b| b)
+                            && !mark_fields(e, &direct[w_in + i], &mut next)
+                        {
+                            // Conservatively compute every tangent below if an
+                            // expression has a field reference `fields_of`
+                            // cannot walk.
+                            ok = false;
+                            break;
                         }
                     }
                     out_masks.push(Some(direct));
@@ -316,34 +303,20 @@ impl<'a> Dualizer<'a> {
                     let direct = unemit(a.common.as_ref(), g + m, &out, self.directions)?;
                     let mut next = vec![vec![false; self.directions]; w_in];
                     let mut ok = true;
-                    let mut mark = |e: &Expression, mask: &[bool]| {
-                        match fields_of(e) {
-                            Ok(fs) => {
-                                for f in fs {
-                                    if let Some(row) = next.get_mut(f) {
-                                        for (dst, &src) in row.iter_mut().zip(mask) {
-                                            *dst |= src;
-                                        }
-                                    }
-                                }
-                            }
-                            Err(_) => ok = false,
-                        }
-                    };
                     for (i, grp) in groupings.iter().enumerate() {
                         if direct[i].iter().any(|&b| b) {
-                            mark(grp, &direct[i]);
+                            ok &= mark_fields(grp, &direct[i], &mut next);
                         }
                     }
                     for (i, meas) in a.measures.iter().enumerate() {
                         if direct[g + i].iter().any(|&b| b) {
                             if let Some(f) = &meas.measure {
                                 for arg in value_args(&f.arguments) {
-                                    mark(arg, &direct[g + i]);
+                                    ok &= mark_fields(arg, &direct[g + i], &mut next);
                                 }
                             }
                             if let Some(filter) = &meas.filter {
-                                mark(filter, &direct[g + i]);
+                                ok &= mark_fields(filter, &direct[g + i], &mut next);
                             }
                         }
                     }
@@ -838,12 +811,7 @@ impl<'a> Dualizer<'a> {
         }
     }
 
-    fn project(
-        &mut self,
-        p: &ProjectRel,
-        d: Dual,
-        wanted: Option<&[Vec<bool>]>,
-    ) -> Result<Dual> {
+    fn project(&mut self, p: &ProjectRel, d: Dual, wanted: Option<&[Vec<bool>]>) -> Result<Dual> {
         let w_in = d.width;
         let big = d.rel_width();
         let m = p.expressions.len();
@@ -1590,6 +1558,22 @@ fn substitute(e: &Expression, args: &[&Expression]) -> Expression {
         }
     });
     out
+}
+
+/// Mark every field referenced by `e` with `mask` in `next`. Returns `false`
+/// if `fields_of` cannot walk `e`, so the caller falls back conservatively.
+fn mark_fields(e: &Expression, mask: &[bool], next: &mut [Vec<bool>]) -> bool {
+    let Ok(fs) = fields_of(e) else {
+        return false;
+    };
+    for f in fs {
+        if let Some(row) = next.get_mut(f) {
+            for (dst, &src) in row.iter_mut().zip(mask) {
+                *dst |= src;
+            }
+        }
+    }
+    true
 }
 
 /// Map `out_wanted` (per output column, per direction) back through

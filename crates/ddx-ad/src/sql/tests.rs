@@ -456,6 +456,8 @@ fn an_unnamed_jvp_named_as_another_column_is_refused() {
         "jvp(f, p.a, 1), jvp(f, p.b, 1) AS f_tangent",
         "jvp(f, p.b, 1) AS f_tangent, jvp(f, p.a, 1)",
         "p.a AS f_tangent, jvp(f, p.a, 1)",
+        "f_tangent, jvp(f, p.a, 1)",
+        "p.f_tangent, jvp(f, p.a, 1)",
     ] {
         let e = Calls::find(&format!("SELECT {columns} FROM p"), &GenericDialect {})
             .unwrap_err()

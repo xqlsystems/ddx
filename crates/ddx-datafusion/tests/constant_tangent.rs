@@ -730,3 +730,94 @@ async fn only_asked_for_pairs_are_computed() {
         .await
     );
 }
+
+#[tokio::test]
+async fn bare_read_and_join_roots_do_not_shift_tangents() {
+    let ctx = SessionContext::new();
+    exec(
+        &ctx,
+        "CREATE TABLE t (i BIGINT, x DOUBLE, y DOUBLE) AS VALUES \
+         (0, 1.0, 2.0), (1, 1.0, NULL), (2, NULL, 2.0)",
+    )
+    .await;
+    exec(
+        &ctx,
+        "CREATE TABLE u (i BIGINT, y DOUBLE) AS VALUES (0, 2.0), (1, NULL), (2, 3.0)",
+    )
+    .await;
+
+    // Bare ReadRel root: `y` is moved by direction 1, not wanted on `y`, so
+    // `dual_plan` clears its tangent after `dual_wanted` returns. `dx` must
+    // still read `x`'s tangent (1.0), not `y`'s (5.0).
+    let read_sql = "SELECT i, x, y, jvp(x, t.x, 1) AS dx, jvp(x, t.y, 5) AS dx_dy \
+                    FROM t ORDER BY i";
+    assert_eq!(
+        show(&ctx, read_sql).await,
+        show(
+            &ctx,
+            "SELECT i, x, y, \
+                    CASE WHEN x IS NULL THEN NULL ELSE 1.0 END AS dx, \
+                    CAST(0.0 AS DOUBLE) AS dx_dy \
+             FROM t ORDER BY i"
+        )
+        .await
+    );
+
+    // JoinRel root with an unwanted moved column on the joined side.
+    let join_sql = "SELECT t.i, t.x, u.y, \
+                           jvp(t.x, t.x, 1) AS dx, \
+                           jvp(t.x, u.y, 5) AS dx_dy \
+                    FROM t JOIN u ON t.i = u.i ORDER BY i";
+    assert_eq!(
+        show(&ctx, join_sql).await,
+        show(
+            &ctx,
+            "SELECT t.i, t.x, u.y, \
+                    CASE WHEN t.x IS NULL THEN NULL ELSE 1.0 END AS dx, \
+                    CAST(0.0 AS DOUBLE) AS dx_dy \
+             FROM t JOIN u ON t.i = u.i ORDER BY t.i"
+        )
+        .await
+    );
+
+    // SetRel (UNION ALL) root with an unwanted moved column.
+    let union_sql = "WITH s AS (SELECT i, x, y FROM t UNION ALL SELECT i + 10 AS i, x, y FROM t) \
+                     SELECT i, x, y, jvp(x, t.x, 1) AS dx, jvp(x, t.y, 5) AS dx_dy \
+                     FROM s ORDER BY i";
+    assert_eq!(
+        show(&ctx, union_sql).await,
+        show(
+            &ctx,
+            "WITH s AS (SELECT i, x, y FROM t UNION ALL SELECT i + 10 AS i, x, y FROM t) \
+             SELECT i, x, y, \
+                    CASE WHEN x IS NULL THEN NULL ELSE 1.0 END AS dx, \
+                    CAST(0.0 AS DOUBLE) AS dx_dy \
+             FROM s ORDER BY i"
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn a_refused_jvp_does_not_run_on_the_backend() {
+    let mut backend = Recording {
+        inner: DataFusion(tables().await),
+        made: Vec::new(),
+        checks: 0,
+    };
+    let programs = Programs::new();
+    let sql = "SELECT i, jvp(ROW_NUMBER() OVER (ORDER BY val), w.val, 1) AS dr FROM w";
+    let err = ddx_ad::rewrite(&mut backend, &programs, &[sql], &GenericDialect {})
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("window function"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        backend.made.is_empty(),
+        "refused jvp should not materialize steps: {:?}",
+        backend.made
+    );
+    assert_eq!(backend.checks, 0);
+}

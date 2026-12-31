@@ -45,8 +45,9 @@ struct Planned {
     /// For `jvp` along numbers, every direction a call of it asks for, each
     /// once, in the order the program takes them; else empty.
     along: Vec<(Vec<ColumnRef>, f64)>,
-    /// For `jvp` along numbers, each `(column, direction)` pair a call asks
-    /// for, so the program computes only those tangents.
+    /// For `jvp`, each `(column, direction)` pair a call asks for, so the
+    /// program computes only those tangents and refuses unsupported ones at
+    /// build time.
     wanted: Vec<(Want, usize)>,
     /// Rows of a `wrt` table's gradient the calls read, where they all say
     /// (see [`Call::pushdown`]).
@@ -304,13 +305,15 @@ fn build<D: Differentiable + ?Sized>(
                 .iter()
                 .map(|(wrt, number)| (&wrt[..], Some(*number)))
                 .collect();
-            let wanted = if along.is_empty() {
+            if along.is_empty() {
                 along.push((wrt, None));
-                None
-            } else {
-                Some(&planned.wanted[..])
-            };
-            Box::new(crate::jvp::jvp_along(of, &along, wanted, options)?)
+            }
+            Box::new(crate::jvp::jvp_along(
+                of,
+                &along,
+                Some(&planned.wanted),
+                options,
+            )?)
         }
     })
 }
@@ -351,23 +354,24 @@ impl Planned {
                 wrt.push(w.clone());
             }
         }
-        if let Some(number) = call.derivative.number() {
-            let dir = match planned[j].direction(&call.derivative) {
+        let dir = match call.derivative.number() {
+            Some(number) => match planned[j].direction(&call.derivative) {
                 Some(d) => d,
                 None => {
                     let wrt = call.derivative.wrt().to_vec();
                     planned[j].along.push((wrt, number));
                     planned[j].along.len() - 1
                 }
+            },
+            None => 0,
+        };
+        if let Site::Tangent { hidden, reuse, .. } = &call.site {
+            let col = match reuse {
+                Some(r) => Want::FromEnd(r.column),
+                None => Want::Named(hidden.clone()),
             };
-            if let Site::Tangent { hidden, reuse, .. } = &call.site {
-                let col = match reuse {
-                    Some(r) => Want::FromEnd(r.column),
-                    None => Want::Named(hidden.clone()),
-                };
-                if !planned[j].wanted.iter().any(|w| w == &(col.clone(), dir)) {
-                    planned[j].wanted.push((col, dir));
-                }
+            if !planned[j].wanted.iter().any(|w| w == &(col.clone(), dir)) {
+                planned[j].wanted.push((col, dir));
             }
         }
         Ok(j)

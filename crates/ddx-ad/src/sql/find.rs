@@ -198,7 +198,9 @@ impl Derivative {
                 },
             ) => {
                 matches!((x, y), (Tangent::Literal(_), Tangent::Literal(_)))
-                    || (x == y && same_columns(u, v))
+                    || (x == y
+                        && u.len() == v.len()
+                        && u.iter().zip(v).all(|(a, b)| same_column(a, b)))
             }
             _ => false,
         }
@@ -519,7 +521,7 @@ impl Found<'_> {
                     .into(),
             ));
         }
-        let (table, names) = one_tables_columns(Transform::Jvp, columns)?;
+        let (table, names) = one_tables_columns(columns)?;
         let at = select_at(select)?;
         let index = match self.selects.iter().position(|&s| s == at) {
             Some(i) => i,
@@ -537,6 +539,10 @@ impl Found<'_> {
         // A name ddx gave it, which another column has.
         let same = |item: &&SelectItem| match item {
             SelectItem::ExprWithAlias { alias, .. } => alias.value.eq_ignore_ascii_case(&name),
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) => id.value.eq_ignore_ascii_case(&name),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts
+                .last()
+                .is_some_and(|id| id.value.eq_ignore_ascii_case(&name)),
             SelectItem::UnnamedExpr(Expr::Function(f)) => {
                 jvp_expr(item).is_some()
                     && tangent_name(select, f).is_ok_and(|n| n.eq_ignore_ascii_case(&name))
@@ -659,11 +665,6 @@ fn literal(arg: &Expr) -> Option<f64> {
         } => literal(expr).map(|v| -v),
         _ => None,
     }
-}
-
-/// Do `a` and `b` name the same columns, in order, case aside?
-fn same_columns(a: &[ColumnRef], b: &[ColumnRef]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_column(x, y))
 }
 
 /// Do `a` and `b` name the same column of the same table, case aside?
@@ -1109,8 +1110,8 @@ fn table_name(name: &ObjectName) -> String {
 
 /// A `jvp` call's columns, all of one table: the table, its parts joined by
 /// `.` unquoted, and the columns' names.
-fn one_tables_columns(kind: Transform, columns: &[&Expr]) -> Result<(String, Vec<String>)> {
-    let usage = kind.usage();
+fn one_tables_columns(columns: &[&Expr]) -> Result<(String, Vec<String>)> {
+    let usage = Transform::Jvp.usage();
     let mut table: Option<String> = None;
     let mut names = Vec::with_capacity(columns.len());
     for e in columns {
@@ -1131,11 +1132,11 @@ fn one_tables_columns(kind: Transform, columns: &[&Expr]) -> Result<(String, Vec
             .join(".");
         match &table {
             Some(first) if !first.eq_ignore_ascii_case(&t) => {
-                return Err(AdError::NotImplemented(format!(
-                    "{}(…) takes columns of one table, so its tangent is shaped like that \
-                     table; call it once per table",
-                    kind.name(),
-                )))
+                return Err(AdError::NotImplemented(
+                    "jvp(…) takes columns of one table, so its tangent is shaped like that \
+                     table; call it once per table"
+                        .into(),
+                ))
             }
             Some(_) => {}
             None => table = Some(t),
