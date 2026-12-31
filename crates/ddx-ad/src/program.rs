@@ -560,6 +560,7 @@ fn build(
             of: Of::Table(table.names.clone()),
             columns,
             tangents: Vec::new(),
+            refused: Vec::new(),
         });
     }
     if !t.contributions.is_empty() {
@@ -583,6 +584,7 @@ fn build(
             of: Of::Output,
             columns: f.output_names.clone(),
             tangents: Vec::new(),
+            refused: Vec::new(),
         },
         gradients,
     };

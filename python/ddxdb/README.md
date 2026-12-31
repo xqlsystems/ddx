@@ -43,8 +43,11 @@ SELECT sample, out, val, jvp(val, w.val, dw) AS val_tangent FROM h
 """)
 ```
 
-One `SELECT`'s `jvp` columns share a tangent; tangents along two tables are
-two `SELECT`s, and add. `vjp(f, column, cotangent)` is the reverse: in a
+One `SELECT`'s `jvp` columns share a tangent, or each is along a number:
+`jvp(f, p.a, 1) AS da, jvp(f, p.b, 1) AS db` is a row of `f`'s Jacobian, in
+one pass, where each output row depends on one row of `p` (a number moves every
+row at once).
+Tangents along two tables are two `SELECT`s, and add. `vjp(f, column, cotangent)` is the reverse: in a
 `SELECT` over a table, the pull-back to each row of a cotangent shaped like
 the CTE `f`'s output. Calls nest: `f`, `e`'s `SELECT`, or a tangent can read
 another call, so a `jvp` of a CTE of gradients is a Hessian-vector product, in

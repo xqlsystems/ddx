@@ -80,6 +80,7 @@ functions! {
     Gte => "gte",
     Equal => "equal",
     IsNull => "is_null",
+    IsNotNull => "is_not_null",
     IsNotDistinctFrom => "is_not_distinct_from",
     And => "and",
     Or => "or",

@@ -1428,7 +1428,7 @@ impl Builder<'_> {
             }
             return Ok(i);
         }
-        let table = wrt_table(names, schema, self.wrt)?;
+        let table = wrt_table(names, schema, self.wrt)?.identified()?;
         self.tables.push(table);
         Ok(self.tables.len() - 1)
     }
@@ -1996,8 +1996,8 @@ pub(crate) fn check_every_wrt_was_read(
 }
 
 /// The `wrt` table `names` (with `schema`): its values are the columns `wrt`
-/// names, its dims the rest. Refused unless every value is floating point and
-/// some column is a dim.
+/// names, its dims the rest. Refused unless every value is floating point.
+/// What joins or sums by the dims also needs one ([`Table::identified`]).
 pub(crate) fn wrt_table(
     names: &[String],
     schema: &NamedStruct,
@@ -2050,16 +2050,6 @@ pub(crate) fn wrt_table(
     let dims: Vec<usize> = (0..schema.names.len())
         .filter(|c| !values.contains(c))
         .collect();
-    // A cotangent is keyed by its table's dims. With none, nothing tells
-    // one row's gradient from another's, and every row would get the sum.
-    if dims.is_empty() {
-        return Err(AdError::InvalidWrt(format!(
-            "every column of table `{}` is a wrt column, so no column identifies its \
-             rows and their gradients cannot be told apart. Add a dim column (a row \
-             index or coordinate) to the table",
-            names.join(".")
-        )));
-    }
     Ok(Table {
         names: names.to_vec(),
         schema: schema.clone(),

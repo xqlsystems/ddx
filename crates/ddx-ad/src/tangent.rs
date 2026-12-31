@@ -26,7 +26,8 @@
 //! which reverse mode transposes.
 //!
 //! A `wrt` table is read joined to its tangent table on its dims; a row the
-//! tangent table lacks has tangent 0. An earlier step of a program (forward
+//! tangent table lacks has tangent 0. A tangent that is the same number at
+//! every row is written beside the values, with no join. An earlier step of a program (forward
 //! over reverse) is read from its own dual, already materialized.
 //!
 //! Nothing is recomputed and nothing is saved: values and tangents are
@@ -98,11 +99,16 @@ impl Tan {
 
 /// A relation's dual: the relation's `width` columns, then the tangents
 /// `tans` point to.
+///
+/// A program may push several directions forward at once ([`crate::jvp`]).
+/// Each has its own tangent of every column, and they share the values, so
+/// a relation is joined, filtered or grouped once for all of them.
 #[derive(Debug, Clone)]
 pub(crate) struct Dual {
     pub rel: Rel,
     pub width: usize,
-    pub tans: Vec<Tan>,
+    /// Along each direction, each column's tangent.
+    pub tans: Vec<Vec<Tan>>,
     /// For each of the relation's columns, whether its last bits can change
     /// from run to run: whether it is computed by an aggregate, window or
     /// subquery that rounds (see [`Functions::rounds`]), as reverse mode's
@@ -115,14 +121,19 @@ pub(crate) struct Dual {
 pub(crate) enum Source {
     /// A `wrt` table, joined to the table `tangent` on its dims. That table
     /// holds the dims, then one tangent per value, in the table's order.
+    /// There is one direction.
     Table { table: Table, tangent: String },
+    /// A table some direction moves by a number: for each direction, the
+    /// columns it moves and the number, their tangent at every row.
+    Numbers(Vec<(Vec<usize>, f64)>),
     /// An earlier step, read from its dual: the table `dual`, whose columns
     /// are `columns`, the step's own first; the step's column `c` has the
-    /// tangent `tans[c]`, a [`Tan::Col`] naming a column of the dual.
+    /// tangent `tans[k][c]` along direction `k`, a [`Tan::Col`] naming a
+    /// column of the dual.
     Step {
         dual: String,
         columns: Vec<String>,
-        tans: Vec<Tan>,
+        tans: Vec<Vec<Tan>>,
         /// The step's [`Dual::jitters`].
         jitters: Vec<bool>,
     },
@@ -139,6 +150,8 @@ pub(crate) struct Dualizer<'a> {
     ew: Elementwise<'a>,
     /// The function declarations of the plan being written.
     pub ext: Extensions,
+    /// How many directions tangents are pushed along.
+    directions: usize,
     source: &'a mut SourceFn<'a>,
     /// [`Dualizer::reads_varied`]'s answers, by relation: the plan a dual is
     /// built of is borrowed for the whole build, so its relations stay put.
@@ -153,12 +166,14 @@ impl<'a> Dualizer<'a> {
         ddx: &'a ddx_core::Ddx,
         functions: &'a Functions,
         ext: Extensions,
+        directions: usize,
         source: &'a mut SourceFn<'a>,
     ) -> Self {
         Dualizer {
             functions,
             ew: Elementwise::new(ddx, functions),
             ext,
+            directions,
             source,
             varied: std::collections::HashMap::new(),
         }
@@ -180,7 +195,7 @@ impl<'a> Dualizer<'a> {
                 break Dual {
                     rel: cur.clone(),
                     width,
-                    tans: vec![Tan::Zero; width],
+                    tans: vec![vec![Tan::Zero; width]; self.directions],
                     jitters: vec![rounds_under(self.functions, cur)?; width],
                 };
             }
@@ -224,15 +239,16 @@ impl<'a> Dualizer<'a> {
 
     /// `tan`, NULL where `value` is NULL and 0 where it is NULL beside a
     /// value that is not (see the module docs).
+    ///
+    /// Written with the NULL in the `ELSE`: where neither can be NULL (`ln(x)`
+    /// of a NOT NULL `x`, along a number), DataFusion's logical and physical
+    /// plans disagree on whether `CASE WHEN … IS NULL THEN NULL ELSE …` can,
+    /// and it refuses to run the step.
     pub fn masked(&mut self, value: Expression, tan: Expression) -> Expression {
         let is_null = self.ext.anchor(Function::IsNull);
-        if_then(
-            vec![
-                (call(is_null, vec![value]), null_f64()),
-                (call(is_null, vec![tan.clone()]), lit_f64(0.0)),
-            ],
-            tan,
-        )
+        let is_not_null = self.ext.anchor(Function::IsNotNull);
+        let tan = if_then(vec![(call(is_null, vec![tan.clone()]), lit_f64(0.0))], tan);
+        if_then(vec![(call(is_not_null, vec![value]), tan)], null_f64())
     }
 
     /// Does anything under `rel` read a table with tangents? Conservatively
@@ -541,7 +557,7 @@ impl<'a> Dualizer<'a> {
         &self,
         common: Option<&RelCommon>,
         width: usize,
-        tans: &[Tan],
+        tans: &[Vec<Tan>],
         jitters: &[bool],
         build: impl FnOnce(Option<RelCommon>) -> Rel,
         direct_of: &dyn Fn(usize) -> usize,
@@ -550,19 +566,13 @@ impl<'a> Dualizer<'a> {
         let out_jitters = outputs.iter().map(|&o| jitters[o]).collect();
         let mut emit: Vec<usize> = outputs.iter().map(|&o| direct_of(o)).collect();
         let n = outputs.len();
-        let mut out_tans = Vec::with_capacity(n);
-        for &o in &outputs {
-            out_tans.push(match &tans[o] {
-                Tan::Col(j) => {
-                    emit.push(*j);
-                    Tan::Col(emit.len() - 1)
-                }
-                other => other.clone(),
-            });
-        }
+        let out_tans = moved(tans, &outputs, |_, j| {
+            emit.push(j);
+            emit.len() - 1
+        });
         // The relation's direct columns are its own, then one per tangent.
         // An emit that keeps them all, in order, needs no projection.
-        let direct = width + tans.iter().filter(|t| matches!(t, Tan::Col(_))).count();
+        let direct = width + carried(tans);
         let identity = emit.len() == direct && emit.iter().enumerate().all(|(i, &c)| i == c);
         Ok(Dual {
             rel: if identity {
@@ -625,6 +635,37 @@ impl<'a> Dualizer<'a> {
                 Ok(Dual {
                     rel: project_emit(joined, exprs, Some(emit)),
                     width: outputs.len(),
+                    tans: vec![tans],
+                    jitters: vec![false; outputs.len()],
+                })
+            }
+            Source::Numbers(along) => {
+                let schema = r.base_schema.clone().ok_or_else(|| {
+                    AdError::Internal(format!("the read of `{}` has no schema", t.names.join(".")))
+                })?;
+                let w = schema.names.len();
+                let is_null = self.ext.anchor(Function::IsNull);
+                let mut exprs = Vec::new();
+                let mut emit: Vec<usize> = outputs.clone();
+                let mut tans = Vec::with_capacity(along.len());
+                for (values, number) in along {
+                    let mut out = Vec::with_capacity(outputs.len());
+                    for &o in &outputs {
+                        out.push(if values.contains(&o) {
+                            let null = (call(is_null, vec![field(o)]), null_f64());
+                            exprs.push(if_then(vec![null], lit_f64(number)));
+                            emit.push(w + exprs.len() - 1);
+                            Tan::Col(emit.len() - 1)
+                        } else {
+                            Tan::Zero
+                        });
+                    }
+                    tans.push(out);
+                }
+                let base = emit::read(t.names.clone(), schema, filter, None);
+                Ok(Dual {
+                    rel: project_emit(base, exprs, Some(emit)),
+                    width: outputs.len(),
                     tans,
                     jitters: vec![false; outputs.len()],
                 })
@@ -643,49 +684,36 @@ impl<'a> Dualizer<'a> {
                     .as_ref()
                     .map(|s| s.names.clone())
                     .unwrap_or_default();
-                let step_columns = &columns[..step_tans.len()];
-                let mut read_columns = named.clone();
-                let mut read_tans = Vec::with_capacity(named.len());
-                let mut read_jitters = Vec::with_capacity(named.len());
-                for n in &named {
-                    let c = step_columns.iter().position(|x| x == n).ok_or_else(|| {
-                        AdError::Internal(format!(
-                            "a read of `{dual}` names a column `{n}` it lacks"
-                        ))
-                    })?;
-                    read_jitters.push(step_jitters[c]);
-                    read_tans.push(match &step_tans[c] {
-                        Tan::Col(j) => {
-                            read_columns.push(columns[*j].clone());
-                            Tan::Col(read_columns.len() - 1)
-                        }
-                        other => other.clone(),
-                    });
-                }
+                let step_columns = &columns[..step_jitters.len()];
+                let picked = named
+                    .iter()
+                    .map(|n| {
+                        step_columns.iter().position(|x| x == n).ok_or_else(|| {
+                            AdError::Internal(format!(
+                                "a read of `{dual}` names a column `{n}` it lacks"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<usize>>>()?;
+                let mut read_columns = named;
+                let read_tans = moved(&step_tans, &picked, |_, j| {
+                    read_columns.push(columns[j].clone());
+                    read_columns.len() - 1
+                });
                 let base = match filter {
                     Some(f) => emit::filter(read_step(&dual, read_columns), f),
                     None => read_step(&dual, read_columns),
                 };
                 let mut emit: Vec<usize> = outputs.clone();
-                let mut tans = Vec::with_capacity(outputs.len());
-                for &o in &outputs {
-                    match read_tans.get(o) {
-                        Some(Tan::Col(j)) => {
-                            emit.push(*j);
-                            tans.push(Tan::Col(emit.len() - 1));
-                        }
-                        Some(Tan::Refused(why)) => tans.push(Tan::Refused(why.clone())),
-                        _ => tans.push(Tan::Zero),
-                    }
-                }
+                let tans = moved(&read_tans, &outputs, |_, j| {
+                    emit.push(j);
+                    emit.len() - 1
+                });
                 Ok(Dual {
                     rel: select(base, emit),
                     width: outputs.len(),
                     tans,
-                    jitters: outputs
-                        .iter()
-                        .map(|&o| read_jitters.get(o).copied().unwrap_or(true))
-                        .collect(),
+                    jitters: outputs.iter().map(|&o| step_jitters[picked[o]]).collect(),
                 })
             }
         }
@@ -698,8 +726,8 @@ impl<'a> Dualizer<'a> {
         let mut tangent_exprs = Vec::new();
         // Tangents of MAX/MIN windows: they read the window's own column, so
         // they go in a second projection over this one.
-        let mut deferred: Vec<(usize, Expression)> = Vec::new();
-        let mut expr_tans: Vec<Tan> = Vec::with_capacity(m);
+        let mut deferred: Vec<(usize, usize, Expression)> = Vec::new();
+        let mut expr_tans: Vec<Vec<Tan>> = vec![Vec::with_capacity(m); d.tans.len()];
         let mut jitters = d.jitters.clone();
         for (i, e) in p.expressions.iter().enumerate() {
             // A window's value can change from run to run as reverse mode
@@ -708,37 +736,35 @@ impl<'a> Dualizer<'a> {
                 Some(RexType::WindowFunction(_)) => true,
                 _ => self.jitters(e, &d.jitters),
             });
-            let tan = if let Some(c) = as_field(e) {
-                // A bare reference is its column, tangent and all.
-                match d.tans.get(c) {
-                    Some(Tan::Col(j)) => Tan::Col(*j),
-                    Some(other) => other.clone(),
-                    None => Tan::Zero,
-                }
-            } else if let Some(RexType::WindowFunction(wf)) = &e.rex_type {
-                match self.window(wf, &d.tans, &d.jitters, big + i)? {
-                    WindowTan::Zero => Tan::Zero,
-                    WindowTan::Refused(why) => Tan::Refused(why),
-                    WindowTan::Now(t) => {
-                        tangent_exprs.push(t);
-                        Tan::Col(big + m + tangent_exprs.len() - 1)
+            for (k, tans) in d.tans.iter().enumerate() {
+                let tan = if let Some(c) = as_field(e) {
+                    // A bare reference is its column, tangent and all.
+                    tans.get(c).cloned().unwrap_or(Tan::Zero)
+                } else if let Some(RexType::WindowFunction(wf)) = &e.rex_type {
+                    match self.window(wf, tans, &d.jitters, big + i)? {
+                        WindowTan::Zero => Tan::Zero,
+                        WindowTan::Refused(why) => Tan::Refused(why),
+                        WindowTan::Now(t) => {
+                            tangent_exprs.push(t);
+                            Tan::Col(big + m + tangent_exprs.len() - 1)
+                        }
+                        WindowTan::Later(t) => {
+                            deferred.push((k, i, t));
+                            Tan::Zero // filled in below
+                        }
                     }
-                    WindowTan::Later(t) => {
-                        deferred.push((i, t));
-                        Tan::Zero // filled in below
+                } else {
+                    match self.tangent_of(e, tans) {
+                        Ok(Some(t)) => {
+                            tangent_exprs.push(t);
+                            Tan::Col(big + m + tangent_exprs.len() - 1)
+                        }
+                        Ok(None) => Tan::Zero,
+                        Err(why) => Tan::Refused(why),
                     }
-                }
-            } else {
-                match self.tangent_of(e, &d.tans) {
-                    Ok(Some(t)) => {
-                        tangent_exprs.push(t);
-                        Tan::Col(big + m + tangent_exprs.len() - 1)
-                    }
-                    Ok(None) => Tan::Zero,
-                    Err(why) => Tan::Refused(why),
-                }
-            };
-            expr_tans.push(tan);
+                };
+                expr_tans[k].push(tan);
+            }
         }
         let q = tangent_exprs.len();
         let mut exprs = p.expressions.clone();
@@ -747,15 +773,14 @@ impl<'a> Dualizer<'a> {
         if !deferred.is_empty() {
             let base = big + m + q;
             let mut later = Vec::new();
-            for (k, (i, t)) in deferred.into_iter().enumerate() {
-                expr_tans[i] = Tan::Col(base + k);
+            for (n, (k, i, t)) in deferred.into_iter().enumerate() {
+                expr_tans[k][i] = Tan::Col(base + n);
                 later.push(t);
             }
             rel = project_emit(rel, later, None);
         }
         // Direct columns: the input's dual, the expressions, their tangents.
-        let mut tans: Vec<Tan> = d.tans.clone();
-        tans.extend(expr_tans);
+        let tans = beside(&d.tans, &expr_tans, 0);
         let direct_of = |o: usize| if o < w_in { o } else { big + (o - w_in) };
         let common = p.common.as_ref();
         self.emitted(common, w_in + m, &tans, &jitters, |_| rel, &direct_of)
@@ -811,8 +836,10 @@ impl<'a> Dualizer<'a> {
             Ok(Some(Reduce::Of(rule, arg))) => (rule, arg.clone()),
             Err(e) => return Ok(WindowTan::Refused(e)),
         };
-        let Some(t) = self.tangent_of(&arg, tans)? else {
-            return Ok(WindowTan::Zero);
+        let t = match self.tangent_of(&arg, tans) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(WindowTan::Zero),
+            Err(e) => return Ok(WindowTan::Refused(e)),
         };
         let masked = self.masked(arg.clone(), t);
         if rule.extreme.is_none() {
@@ -938,26 +965,15 @@ impl<'a> Dualizer<'a> {
         };
         let expression = shift(&j.expression)?;
         let post_join_filter = shift(&j.post_join_filter)?;
-        let right_tans = |tans: &[Tan]| -> Vec<Tan> {
-            tans.iter()
-                .map(|t| match t {
-                    Tan::Col(c) => Tan::Col(big_l + c),
-                    other => other.clone(),
-                })
-                .collect()
-        };
         type Direct = Box<dyn Fn(usize) -> usize>;
-        let (width, tans, jitters, direct_of): (usize, Vec<Tan>, Vec<bool>, Direct) = match kind {
-            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer => {
-                let mut tans = l.tans.clone();
-                tans.extend(right_tans(&r.tans));
-                (
-                    wl + wr,
-                    tans,
-                    [&l.jitters[..], &r.jitters[..]].concat(),
-                    Box::new(move |o| if o < wl { o } else { big_l + (o - wl) }),
-                )
-            }
+        type Tans = Vec<Vec<Tan>>;
+        let (width, tans, jitters, direct_of): (usize, Tans, Vec<bool>, Direct) = match kind {
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer => (
+                wl + wr,
+                beside(&l.tans, &r.tans, big_l),
+                [&l.jitters[..], &r.jitters[..]].concat(),
+                Box::new(move |o| if o < wl { o } else { big_l + (o - wl) }),
+            ),
             JoinType::LeftSemi | JoinType::LeftAnti => {
                 (wl, l.tans.clone(), l.jitters.clone(), Box::new(|o| o))
             }
@@ -998,11 +1014,7 @@ impl<'a> Dualizer<'a> {
         let r = self.dual(input(&c.right)?)?;
         let (wl, wr) = (l.width, r.width);
         let big_l = l.rel_width();
-        let mut tans = l.tans.clone();
-        tans.extend(r.tans.iter().map(|t| match t {
-            Tan::Col(c) => Tan::Col(big_l + c),
-            other => other.clone(),
-        }));
+        let tans = beside(&l.tans, &r.tans, big_l);
         let jitters = [&l.jitters[..], &r.jitters[..]].concat();
         let (left, right) = (l.rel, r.rel);
         self.emitted(
@@ -1024,25 +1036,27 @@ impl<'a> Dualizer<'a> {
 
     fn aggregate(&mut self, a: &AggregateRel, d: Dual) -> Result<Dual> {
         let groupings: Vec<Expression> = grouping_expressions(a)?.into_iter().cloned().collect();
-        let varied = |f: usize| d.tans.get(f).is_some_and(Tan::varied);
         let g = groupings.len();
-        let mut tans: Vec<Tan> = Vec::new();
+        let mut tans: Vec<Vec<Tan>> = vec![Vec::new(); d.tans.len()];
         let mut jitters: Vec<bool> = groupings
             .iter()
             .map(|k| self.jitters(k, &d.jitters))
             .collect();
-        for k in &groupings {
-            tans.push(if depends(self.functions, k, &varied)? {
-                Tan::Refused(AdError::NotImplemented(
-                    "a tangent through a GROUP BY key: the aggregate groups by a value that \
-                     depends on a wrt column, and that value is then used as a number (a SELECT \
-                     DISTINCT groups by every column it returns, so one over such a column \
-                     is the same)"
-                        .into(),
-                ))
-            } else {
-                Tan::Zero
-            });
+        for (out, along) in tans.iter_mut().zip(&d.tans) {
+            let varied = |f: usize| along.get(f).is_some_and(Tan::varied);
+            for k in &groupings {
+                out.push(if depends(self.functions, k, &varied)? {
+                    Tan::Refused(AdError::NotImplemented(
+                        "a tangent through a GROUP BY key: the aggregate groups by a value that \
+                         depends on a wrt column, and that value is then used as a number (a \
+                         SELECT DISTINCT groups by every column it returns, so one over such a \
+                         column is the same)"
+                            .into(),
+                    ))
+                } else {
+                    Tan::Zero
+                });
+            }
         }
         // Windows the MAX and MIN rules read: each the extreme of a measure's
         // argument over its group, appended to the input.
@@ -1052,15 +1066,17 @@ impl<'a> Dualizer<'a> {
         let m = a.measures.len();
         for measure in &a.measures {
             jitters.push(self.measure_jitters(measure, &d.jitters));
-            let tan = self.measure(measure, &groupings, &d, base, &mut windows);
-            tans.push(match tan {
-                Ok(Some(tm)) => {
-                    tangent_measures.push(tm);
-                    Tan::Col(g + m + tangent_measures.len() - 1)
-                }
-                Ok(None) => Tan::Zero,
-                Err(why) => Tan::Refused(why),
-            });
+            for (out, along) in tans.iter_mut().zip(&d.tans) {
+                let tan = self.measure(measure, &groupings, along, &d.jitters, base, &mut windows);
+                out.push(match tan {
+                    Ok(Some(tm)) => {
+                        tangent_measures.push(tm);
+                        Tan::Col(g + m + tangent_measures.len() - 1)
+                    }
+                    Ok(None) => Tan::Zero,
+                    Err(why) => Tan::Refused(why),
+                });
+            }
         }
         let mut rel_input = if windows.is_empty() {
             d.rel
@@ -1129,18 +1145,20 @@ impl<'a> Dualizer<'a> {
         )
     }
 
-    /// A measure's tangent measure over the aggregate's input `d`, or
-    /// `None` when it has none. `windows` collects the windows it reads,
-    /// appended to the input after `base` columns.
+    /// A measure's tangent measure over the aggregate's input, a dual with
+    /// the tangents `tans` and [`Dual::jitters`] `jitters`, or `None` when
+    /// it has none. `windows` collects the windows it reads, appended to the
+    /// input after `base` columns: an extreme's is the same along every
+    /// direction, and written once.
     fn measure(
         &mut self,
         measure: &Measure,
         groupings: &[Expression],
-        d: &Dual,
+        tans: &[Tan],
+        jitters: &[bool],
         base: usize,
         windows: &mut Vec<Expression>,
     ) -> Result<Option<Measure>> {
-        let tans = &d.tans[..];
         let f = measure
             .measure
             .as_ref()
@@ -1199,16 +1217,16 @@ impl<'a> Dualizer<'a> {
                     vec![(call(isnan, vec![arg.clone()]), null_f64())],
                     arg.clone(),
                 );
-                windows.push(crate::expr::window(
-                    extreme,
-                    vec![skip_nan],
-                    groupings.to_vec(),
-                ));
-                field(base + windows.len() - 1)
+                let w = crate::expr::window(extreme, vec![skip_nan], groupings.to_vec());
+                let at = windows.iter().position(|x| *x == w).unwrap_or_else(|| {
+                    windows.push(w);
+                    windows.len() - 1
+                });
+                field(base + at)
             }
         };
         let masked = self.masked(arg.clone(), t);
-        let tolerant = self.jitters(&arg, &d.jitters);
+        let tolerant = self.jitters(&arg, jitters);
         let (function_reference, counted) = self.counted(rule, arg, masked, extreme, tolerant);
         Ok(Some(Measure {
             measure: Some(AggregateFunction {
@@ -1264,13 +1282,15 @@ impl<'a> Dualizer<'a> {
             .ok_or_else(|| AdError::InvalidPlan("a set operation with no inputs".into()))?
             .width;
         // A column has a tangent if any input gives it one.
-        let mut out: Vec<Tan> = vec![Tan::Zero; w];
+        let mut out: Vec<Vec<Tan>> = vec![vec![Tan::Zero; w]; self.directions];
         for d in &duals {
-            for (c, t) in d.tans.iter().enumerate() {
-                match (&out[c], t) {
-                    (Tan::Refused(_), _) | (_, Tan::Zero) => {}
-                    (_, Tan::Refused(why)) => out[c] = Tan::Refused(why.clone()),
-                    (_, Tan::Col(_)) => out[c] = Tan::Col(0),
+            for (out, along) in out.iter_mut().zip(&d.tans) {
+                for (out, t) in out.iter_mut().zip(along) {
+                    match (&*out, t) {
+                        (Tan::Refused(_), _) | (_, Tan::Zero) => {}
+                        (_, Tan::Refused(why)) => *out = Tan::Refused(why.clone()),
+                        (_, Tan::Col(_)) => *out = Tan::Col(0),
+                    }
                 }
             }
         }
@@ -1281,15 +1301,18 @@ impl<'a> Dualizer<'a> {
                 *j |= x;
             }
         }
-        let carried: Vec<usize> = (0..w).filter(|&c| matches!(out[c], Tan::Col(_))).collect();
+        let carried: Vec<(usize, usize)> = (0..out.len())
+            .flat_map(|k| (0..w).map(move |c| (k, c)))
+            .filter(|&(k, c)| matches!(out[k][c], Tan::Col(_)))
+            .collect();
         let inputs = duals
             .into_iter()
             .map(|d| {
                 let big = d.rel_width();
                 let mut emit: Vec<usize> = (0..w).collect();
                 let mut zeros = Vec::new();
-                for &c in &carried {
-                    match d.tans[c] {
+                for &(k, c) in &carried {
+                    match d.tans[k][c] {
                         Tan::Col(j) => emit.push(j),
                         _ => {
                             zeros.push(lit_f64(0.0));
@@ -1300,8 +1323,8 @@ impl<'a> Dualizer<'a> {
                 project_emit(d.rel, zeros, Some(emit))
             })
             .collect();
-        for (k, &c) in carried.iter().enumerate() {
-            out[c] = Tan::Col(w + k);
+        for (n, &(k, c)) in carried.iter().enumerate() {
+            out[k][c] = Tan::Col(w + n);
         }
         let set = Rel {
             rel_type: Some(RelType::Set(SetRel {
@@ -1318,13 +1341,52 @@ impl<'a> Dualizer<'a> {
 impl Dual {
     /// Its number of columns, values and tangents.
     pub fn rel_width(&self) -> usize {
-        self.width
-            + self
-                .tans
-                .iter()
-                .filter(|t| matches!(t, Tan::Col(_)))
-                .count()
+        self.width + carried(&self.tans)
     }
+}
+
+/// The tangents of the columns `picked`, along each direction, each that is a
+/// column where `place(column, tangent)` puts it.
+pub(crate) fn moved(
+    tans: &[Vec<Tan>],
+    picked: &[usize],
+    mut place: impl FnMut(usize, usize) -> usize,
+) -> Vec<Vec<Tan>> {
+    let mut out = Vec::with_capacity(tans.len());
+    for along in tans {
+        let mut row = Vec::with_capacity(picked.len());
+        for &c in picked {
+            row.push(match &along[c] {
+                Tan::Col(j) => Tan::Col(place(c, *j)),
+                other => other.clone(),
+            });
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// How many columns hold a tangent of `tans`, along every direction.
+fn carried(tans: &[Vec<Tan>]) -> usize {
+    tans.iter()
+        .flatten()
+        .filter(|t| matches!(t, Tan::Col(_)))
+        .count()
+}
+
+/// Along each direction, `left`'s tangents then `right`'s, whose columns
+/// come `shift` later.
+fn beside(left: &[Vec<Tan>], right: &[Vec<Tan>], shift: usize) -> Vec<Vec<Tan>> {
+    left.iter()
+        .zip(right)
+        .map(|(l, r)| {
+            let r = r.iter().map(|t| match t {
+                Tan::Col(c) => Tan::Col(shift + c),
+                other => other.clone(),
+            });
+            l.iter().cloned().chain(r).collect()
+        })
+        .collect()
 }
 
 /// A window function's tangent.

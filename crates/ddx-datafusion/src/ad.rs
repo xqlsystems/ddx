@@ -402,7 +402,7 @@ fn refuse_what_substrait_loses(plan: &LogicalPlan) -> Result<()> {
 ///
 /// Each program runs first, once, however many calls use it (one per
 /// objective for `grad`, per objective and cotangent for `vjp`, per
-/// `SELECT` and tangent for `jvp`), and each call is replaced by a read of
+/// `SELECT` for `jvp`), and each call is replaced by a read of
 /// what it needs before the statement is planned. A statement with no such
 /// call is planned as it is. The programs' tables and the cotangents and
 /// tangents are dropped once the statement is planned; the returned

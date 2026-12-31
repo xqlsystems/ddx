@@ -21,7 +21,8 @@
 //!
 //! For a table the query reads, the values are the columns named in `wrt`, and
 //! the dims are all the others. A table whose every column is named in `wrt`
-//! has no dims and is refused. That the dims identify the rows (no two rows
+//! has no dims and is refused, except by a `jvp` along a number, which joins
+//! nothing by them. That the dims identify the rows (no two rows
 //! share a dim tuple) is the XQL model's promise. A plan cannot show it, so
 //! each program carries a check that runs before its steps
 //! ([`crate::BackwardProgram::checks`]) and refuses a table that breaks it,
@@ -30,6 +31,8 @@
 //! a join's dims are both sides' dims.
 
 use substrait::proto::NamedStruct;
+
+use crate::error::{AdError, Result};
 
 /// A column of a table the query reads: what a gradient is taken with respect
 /// to.
@@ -78,6 +81,21 @@ impl Table {
     #[must_use]
     pub fn columns(&self) -> &[String] {
         &self.schema.names
+    }
+
+    /// It, refused if it has no dims. A cotangent, or a table of tangents, is
+    /// keyed by its table's dims. With none, nothing tells one row's from
+    /// another's, and every row would get the sum.
+    pub(crate) fn identified(self) -> Result<Self> {
+        if self.dims.is_empty() {
+            return Err(AdError::InvalidWrt(format!(
+                "every column of table `{}` is a wrt column, so no column identifies its \
+                 rows and their gradients cannot be told apart. Add a dim column (a row \
+                 index or coordinate) to the table",
+                self.names.join(".")
+            )));
+        }
+        Ok(self)
     }
 }
 

@@ -9,7 +9,7 @@ use ddx_core::sqlparser::ast::Query;
 use ddx_core::sqlparser::dialect::Dialect;
 use substrait::proto::Plan;
 
-use super::find::{same_column, same_columns, Call, Calls, Derivative, Site, Tangent, Transform};
+use super::find::{same_column, Call, Calls, Derivative, Site, Transform};
 use super::rewrite::{quote, Answer};
 use crate::compose::{After, Differentiable, Subject};
 use crate::error::{AdError, Result};
@@ -38,8 +38,12 @@ impl<T: Program + Differentiable + Send> Built for T {
 /// it, with what its query and seed read.
 struct Planned {
     /// For `grad` and `vjp`, with respect to every column any call of it
-    /// names, each once, case aside; for `jvp`, one call's columns.
+    /// names, each once, case aside; for `jvp` along a table, one call's
+    /// columns.
     derivative: Derivative,
+    /// For `jvp` along numbers, every direction a call of it asks for, each
+    /// once, in the order the program takes them; else empty.
+    along: Vec<(Vec<ColumnRef>, f64)>,
     /// Rows of a `wrt` table's gradient the calls read, where they all say
     /// (see [`Call::pushdown`]).
     pushdown: Vec<Restriction>,
@@ -99,8 +103,8 @@ pub(super) struct Derivatives {
 impl Derivatives {
     /// Find each statement's calls and plan the derivatives they need: for
     /// `grad` and `vjp`, one per query (and cotangent), with respect to
-    /// every column asked about; for `jvp`, one per `SELECT`, columns and
-    /// tangent. A call that another's query or seed reads is planned first.
+    /// every column asked about; for `jvp`, one per `SELECT` (along numbers,
+    /// or along one table). A call that another's query or seed reads is planned first.
     pub fn plan(statements: &[&str], dialect: &dyn Dialect) -> Result<Derivatives> {
         let mut planned = Vec::new();
         let mut texts = Vec::with_capacity(statements.len());
@@ -127,10 +131,13 @@ impl Derivatives {
         let tree = p.query.rewrite_query(&self.planned, &self.built)?;
         Ok(Some(Job {
             index,
+            // The numbers are written into the program, so they are part of
+            // what it is kept under.
             derivative: format!(
-                "{} {:?}",
+                "{} {:?} {:?}",
                 p.derivative.transform().name(),
-                p.derivative.wrt()
+                p.derivative.wrt(),
+                p.along
             ),
             query: match &tree {
                 Some(t) => t.to_string(),
@@ -159,9 +166,9 @@ impl Derivatives {
             .map(|&j| self.built[j].differentiable())
             .collect();
         let program = if inner.is_empty() {
-            build(&p.derivative, plan, options)?
+            build(p, plan, options)?
         } else {
-            build(&p.derivative, &After::new(&inner, plan)?, options)?
+            build(p, &After::new(&inner, plan)?, options)?
         };
         self.built.push(program);
         Ok(&*self.built[job.index])
@@ -217,41 +224,14 @@ impl Derivatives {
                 continue;
             }
             let columns: Vec<String> = input.columns.iter().map(|c| quote(c)).collect();
-            let query = match (&p.derivative, &seed) {
-                (_, Some(seed)) => {
-                    format!("SELECT {} FROM ({seed}) AS __ddx_seed", columns.join(", "))
-                }
-                // The same number at every row of the table: the table's own
-                // dims, and the number under each wrt column's name.
-                (
-                    Derivative::Jvp {
-                        wrt,
-                        tangent: Tangent::Literal { value, table },
-                        ..
-                    },
-                    None,
-                ) => {
-                    let picked: Vec<String> = input
-                        .columns
-                        .iter()
-                        .map(|c| {
-                            if wrt.iter().any(|w| w.column.eq_ignore_ascii_case(c)) {
-                                format!("CAST({value:?} AS DOUBLE) AS {}", quote(c))
-                            } else {
-                                quote(c)
-                            }
-                        })
-                        .collect();
-                    format!("SELECT {} FROM {table}", picked.join(", "))
-                }
-                _ => {
-                    return Err(AdError::Internal(format!(
-                        "a {} job has no table to register as `{}`",
-                        p.derivative.transform().name(),
-                        input.name
-                    )))
-                }
-            };
+            let seed = seed.as_ref().ok_or_else(|| {
+                AdError::Internal(format!(
+                    "a {} job has no table to register as `{}`",
+                    p.derivative.transform().name(),
+                    input.name
+                ))
+            })?;
+            let query = format!("SELECT {} FROM ({seed}) AS __ddx_seed", columns.join(", "));
             out.push((input.name.clone(), query));
         }
         Ok(out)
@@ -303,16 +283,26 @@ impl Derivatives {
     }
 }
 
-/// The program `derivative` takes of `of`.
+/// The program `planned` takes of `of`.
 fn build<D: Differentiable + ?Sized>(
-    derivative: &Derivative,
+    planned: &Planned,
     of: &D,
     options: &Options,
 ) -> Result<Box<dyn Built>> {
-    Ok(match derivative {
+    Ok(match &planned.derivative {
         Derivative::Grad { wrt, .. } => Box::new(crate::grad_with(of, wrt, options)?),
         Derivative::Vjp { wrt, .. } => Box::new(crate::vjp_with(of, wrt, options)?),
-        Derivative::Jvp { wrt, .. } => Box::new(crate::jvp_with(of, wrt, options)?),
+        Derivative::Jvp { wrt, .. } => {
+            let mut along: Vec<(&[ColumnRef], Option<f64>)> = planned
+                .along
+                .iter()
+                .map(|(wrt, number)| (&wrt[..], Some(*number)))
+                .collect();
+            if along.is_empty() {
+                along.push((wrt, None));
+            }
+            Box::new(crate::jvp::jvp_along(of, &along, options)?)
+        }
     })
 }
 
@@ -337,6 +327,7 @@ impl Planned {
                 derivative.wrt_mut().clear();
                 planned.push(Planned {
                     derivative,
+                    along: Vec::new(),
                     pushdown: Vec::new(),
                     query,
                     seed,
@@ -350,13 +341,31 @@ impl Planned {
                 wrt.push(w.clone());
             }
         }
+        if let Some(number) = call.derivative.number() {
+            if planned[j].direction(&call.derivative).is_none() {
+                let wrt = call.derivative.wrt().to_vec();
+                planned[j].along.push((wrt, number));
+            }
+        }
         Ok(j)
     }
 
+    /// Which of the program's directions `derivative`, a call's along a
+    /// number, is along: `None` if none is.
+    ///
+    /// Names are compared as written: a table can have columns `a` and `A`,
+    /// and two spellings of one column only cost a direction.
+    fn direction(&self, derivative: &Derivative) -> Option<usize> {
+        self.along.iter().position(|(wrt, number)| {
+            Some(*number) == derivative.number() && wrt == derivative.wrt()
+        })
+    }
+
     /// Does a call of `derivative` need this program? The same
-    /// transformation of the same query along the same seed; for `jvp`,
-    /// along exactly the same columns too, since each call gets its own
-    /// tangents and one program along both would add them.
+    /// transformation of the same query along the same seed; for `jvp`
+    /// along a table, along exactly the same columns too, since each call
+    /// gets its own tangents and one tangent along both would add them. A
+    /// `jvp` program along numbers takes any number of directions.
     fn takes(&self, derivative: &Derivative) -> bool {
         match (&self.derivative, derivative) {
             (Derivative::Grad { of: a, .. }, Derivative::Grad { of: b, .. }) => a == b,
@@ -372,18 +381,9 @@ impl Planned {
                     ..
                 },
             ) => a == b && x == y,
-            (
-                Derivative::Jvp {
-                    of: a,
-                    wrt: u,
-                    tangent: x,
-                },
-                Derivative::Jvp {
-                    of: b,
-                    wrt: v,
-                    tangent: y,
-                },
-            ) => a == b && x == y && same_columns(u, v),
+            (Derivative::Jvp { of: a, .. }, Derivative::Jvp { of: b, .. }) => {
+                a == b && self.derivative.joins(derivative)
+            }
             _ => false,
         }
     }
@@ -552,7 +552,19 @@ impl Text {
                     return Err(AdError::Internal(format!("job {j}'s program is a query")));
                 };
                 match calls.calls[i].derivative.transform() {
-                    Transform::Jvp => Ok(Answer::Value(parts.value)),
+                    Transform::Jvp => {
+                        let call = &calls.calls[i].derivative;
+                        let direction = match call.number() {
+                            Some(_) => planned[j].direction(call).ok_or_else(|| {
+                                AdError::Internal(format!("job {j} has no direction for a call"))
+                            })?,
+                            None => 0,
+                        };
+                        Ok(Answer::Value {
+                            value: parts.value,
+                            direction,
+                        })
+                    }
                     _ => gradient(&calls.calls[i], &planned[j].derivative, parts.gradients),
                 }
             })

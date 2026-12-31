@@ -29,9 +29,12 @@ or a number: ``jvp(sin(x), t.x, 1)`` is ``cos(x)``, row by row)::
         SELECT SUM(val * val) AS l, jvp(SUM(val * val), w.val, v) AS dl FROM w
     ''')
 
-One ``SELECT``'s ``jvp`` columns share a tangent; tangents along two tables
-are two ``SELECT`` statements, and add. :class:`ddxdb.Context` understands the
-same syntax in its ``.sql()``.
+One ``SELECT``'s ``jvp`` columns share a tangent, or each is along a number:
+``jvp(f, p.a, 1) AS da, jvp(f, p.b, 1) AS db`` is a row of ``f``'s Jacobian, in
+one pass, where each output row depends on one row of ``p`` (a number moves every
+row at once).
+Tangents along two tables are two ``SELECT`` statements, and add.
+:class:`ddxdb.Context` understands the same syntax in its ``.sql()``.
 
 Underneath, :func:`grad` turns a loss query into a :class:`BackwardProgram` of
 Substrait plans, and :func:`run` runs them on the context and returns what

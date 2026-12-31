@@ -81,7 +81,8 @@
 //! differentiates one query with respect to every column any call of it
 //! names, so statements that update different tables from one objective pay
 //! for one backward pass; a `jvp` program pushes one `SELECT` forward along
-//! one tangent. A program comes after any whose result its query reads, and
+//! one tangent, or along each of the numbers its calls name. A program comes
+//! after any whose result its query reads, and
 //! differentiates through it; a query that reads, through its CTEs, a call
 //! of itself is refused, since no order runs either first. Each is run on
 //! the engine as [`crate::run`] runs one. An engine inlines a CTE at every

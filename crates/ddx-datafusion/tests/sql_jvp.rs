@@ -290,8 +290,8 @@ async fn along_a_number_jvp_is_the_derivative_of_an_expression_row_by_row() {
 
 #[tokio::test]
 async fn a_number_tangent_of_a_quoted_table_has_that_tables_rows() {
-    // `"W"` and `w` are two tables to DataFusion. A tangent built from `w`'s
-    // rows would be missing row 1, whose tangent would then count as 0.
+    // `"W"` and `w` are two tables to DataFusion, and the plan reads only
+    // the first.
     let ctx = SessionContext::new();
     exec(
         &ctx,

@@ -23,6 +23,8 @@
 //! A cotangent and a tangent are shaped like what they are of, as in JAX:
 //! its keys, then a number for each of its values, under the values' names.
 
+use crate::error::AdError;
+
 /// What an [`InputTable`] or an [`OutputTable`] is of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -80,6 +82,10 @@ pub struct OutputTable {
     /// where it is; empty otherwise. A column no `wrt` column moves has none:
     /// its tangent is 0.
     pub tangents: Vec<Tangent>,
+    /// Each column whose tangent ddx cannot give, the direction it is along,
+    /// and why. SQL's calls may not ask for it, so only one that does is
+    /// refused; [`jvp`](crate::jvp) itself refuses the program.
+    pub(crate) refused: Vec<(String, usize, AdError)>,
 }
 
 /// Where a column's tangent is, in an [`OutputTable`].
@@ -90,6 +96,9 @@ pub struct Tangent {
     pub column: String,
     /// The column holding its tangent.
     pub tangent: String,
+    /// Which of the program's directions it is along (see
+    /// [`crate::jvp::jvp_along`]); 0 when there is one.
+    pub(crate) direction: usize,
 }
 
 impl OutputTable {
