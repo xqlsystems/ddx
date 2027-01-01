@@ -79,8 +79,8 @@ pub struct OutputTable {
     /// tangents, if any, come after them.
     pub columns: Vec<String>,
     /// For a [`jvp`](crate::jvp) program, each column that has a tangent and
-    /// where it is; empty otherwise. A column no `wrt` column moves has none:
-    /// its tangent is 0.
+    /// where it is; empty otherwise. A column has none if no `wrt` column moves
+    /// it (its tangent is 0), or if no SQL call asks for it.
     pub tangents: Vec<Tangent>,
     /// Each column whose tangent ddx cannot give, the direction it is along,
     /// and why. SQL's calls may not ask for it, so only one that does is

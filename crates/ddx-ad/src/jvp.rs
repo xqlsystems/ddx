@@ -127,8 +127,8 @@ pub fn jvp_with<D: Differentiable + ?Sized>(
 /// directions there are. When `wanted` is given, only those `(column,
 /// direction)` pairs are computed for the output. [`Tangent`] says which
 /// direction each tangent is along, in the order of `along`. A tangent ddx
-/// cannot give is recorded, not an error ([`OutputTable::refused`]): the
-/// calls may not ask for it.
+/// cannot give is an error if it is one of `wanted`, and recorded
+/// ([`OutputTable::refused`]) if `wanted` is not given.
 pub(crate) fn jvp_along<D: Differentiable + ?Sized>(
     of: &D,
     along: &[(&[ColumnRef], Option<f64>)],
