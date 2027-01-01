@@ -453,6 +453,17 @@ def test_jvps_along_several_numbers_are_a_row_of_the_jacobian(ad, con):
     assert ad.sql(con, grouped).fetchall() == [(1.0, 0.5, 1.0), (2.0, 0.25, 2.0)]
 
 
+@pytest.mark.parametrize("columns", ['"__ddx_jvp_0"', "*"])
+def test_a_column_named_like_a_jvp_call_s_is_an_error(ad, con, columns):
+    # DuckDB allows two columns of one name, so the tangent could be read from
+    # the wrong one.
+    statement = f"""WITH r AS (SELECT val, 2 * val AS "__ddx_jvp_0" FROM w),
+        s AS (SELECT {columns}, jvp(val * val, w.val, 1) AS d FROM r)
+        SELECT SUM(d) AS d FROM s"""
+    with pytest.raises(Exception, match="named `__ddx_jvp_0`"):
+        ad.sql(con, statement)
+
+
 @pytest.mark.xfail(
     strict=True,
     reason="DuckDB plans an uncorrelated EXISTS as a cross join with a LIMIT 1, which ddx-ad refuses "

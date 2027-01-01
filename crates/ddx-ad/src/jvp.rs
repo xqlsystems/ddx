@@ -334,9 +334,19 @@ fn dual_plan(
             let mut m = vec![vec![false; directions]; names.len()];
             for (col, dir) in wanted {
                 let idx = match col {
-                    Want::Named(name) => names.iter().position(|n| n == name).ok_or_else(|| {
-                        AdError::Internal(format!("no output column `{name}` in jvp plan"))
-                    })?,
+                    Want::Named(name) => {
+                        let mut at = (0..names.len()).filter(|&i| names[i] == *name);
+                        let first = at.next().ok_or_else(|| {
+                            AdError::Internal(format!("no output column `{name}` in jvp plan"))
+                        })?;
+                        if at.next().is_some() {
+                            return Err(AdError::InvalidPlan(format!(
+                                "a column beside jvp(…) is named `{name}`, and the `__ddx_` \
+                                 prefix is reserved; rename it"
+                            )));
+                        }
+                        first
+                    }
                     Want::FromEnd(from_end) => {
                         let valid = *from_end > 0 && *from_end <= names.len();
                         if !valid {
