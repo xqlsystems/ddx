@@ -524,7 +524,8 @@ pub(super) async fn sql_checks(
             }
         }
 
-        // jvp of the loss, along a tangent table and along a number.
+        // jvp of the loss, along a tangent table and along a number, with
+        // another beside it.
         let coefs = tangent_coefs(rng, tb);
         let tan = format!("tan_user_{t}");
         register_tangent(ctx, &tan, tb, &coefs)?;
@@ -535,7 +536,13 @@ pub(super) async fn sql_checks(
             ("sql-jvp-loss", tan.clone(), want, abs),
             ("sql-jvp-number", "2.5".to_string(), want_n, abs_n),
         ] {
-            let sql = format!("{lp} SELECT loss, jvp(loss, {t}.val, {tangent}) AS dl FROM loss");
+            let number = label == "sql-jvp-number";
+            let other = match number {
+                true => format!(", jvp(loss, {t}.val, -1) AS dm"),
+                false => String::new(),
+            };
+            let sql =
+                format!("{lp} SELECT loss, jvp(loss, {t}.val, {tangent}) AS dl{other} FROM loss");
             match query_sql(ctx, &sql).await {
                 Err(e) => failed(label, &sql, &e, out),
                 Ok(r) => {
@@ -545,6 +552,13 @@ pub(super) async fn sql_checks(
                         || !same(row.first().copied().flatten(), Some(l0), 0.0, 1e-9)
                         || !(want.is_finite()
                             && same(row.get(1).copied().flatten(), Some(want), abs, 1e-8)
+                            && (!number
+                                || same(
+                                    row.get(2).copied().flatten(),
+                                    Some(want / -2.5),
+                                    abs,
+                                    1e-8,
+                                ))
                             || !want.is_finite())
                     {
                         out.fail(format!(

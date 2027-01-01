@@ -115,6 +115,10 @@ MUTANTS = [
      "        let step = program.step(i);\n"
      "        ctx.deregister_table(step.name.as_str())?;",
      "release leaves the program's last step on the context"),
+    ("directions-crossed", f"{AD}/sql/rewrite.rs",
+     ".find(|t| &t.column == c && t.direction == along)",
+     ".find(|t| &t.column == c)",
+     "every jvp along a number of a SELECT gets the first one's tangent"),
     ("sql-case-sensitive", f"{AD}/sql/plan.rs",
      ".any(|w| table_matches(&w.table, names) && w.column.eq_ignore_ascii_case(c))",
      ".any(|w| table_matches(&w.table, names) && w.column == c)",

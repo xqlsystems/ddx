@@ -168,6 +168,7 @@ mod tests {
                 of: Of::Output,
                 columns: Vec::new(),
                 tangents: Vec::new(),
+                refused: Vec::new(),
             },
             gradients: Vec::new(),
         })

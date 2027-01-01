@@ -422,6 +422,7 @@ impl After {
             of: Of::Output,
             columns: names.clone(),
             tangents: Vec::new(),
+            refused: Vec::new(),
         };
         // A relation the query shares is a step of its own, read by name
         // wherever the query reads it; the query's root writes the value.
@@ -647,6 +648,7 @@ mod tests {
             of: Of::Output,
             columns: vec!["c0".into()],
             tangents: Vec::new(),
+            refused: Vec::new(),
         };
         let parts = Parts {
             inputs: &[],
@@ -682,6 +684,7 @@ mod tests {
             of: Of::Output,
             columns: vec!["c0".into()],
             tangents: Vec::new(),
+            refused: Vec::new(),
         };
         let parts = Parts {
             inputs: &[],

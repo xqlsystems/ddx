@@ -1326,7 +1326,7 @@ recomputations repeatable.
 | `COUNT` | none |
 | `UNION ALL` | each input's tangents, 0 where an input has none |
 | `ddx_stop_gradient(x)` | none |
-| a `wrt` table | its rows joined to the tangent table on its dims |
+| a `wrt` table | its rows joined to the tangent table on its dims, or, along a number, the number beside each value |
 
 The reduce rows are each the reduction's linear form, `Σ coef · ṫ` over its
 group, rendered as a tangent.
@@ -1388,8 +1388,8 @@ form needed a join on every dim. A call that is a column of its own, with no
 alias, is named `{c}_grad`. A tangent has `e`'s rows, so `jvp` is a
 column of its own of the `SELECT` computing `e` (the statement's or a
 CTE's), named by its alias or, for a column `e`, `{e}_tangent`. One
-`SELECT`'s `jvp` columns share a tangent; tangents along two tables are two
-`SELECT`s, and add:
+`SELECT`'s `jvp` columns share a tangent, unless each is along a number
+(below); tangents along two tables are two `SELECT`s, and add:
 
 ```sql
 WITH h AS (SELECT x.n, w.o, tanh(SUM(x.v * w.val) + MAX(b.val)) AS y
@@ -1402,8 +1402,27 @@ SELECT j.n, j.o, j.y, j.t + k.t AS dy FROM j JOIN k ON j.n = k.n AND j.o = k.o
 
 A `jvp`'s tangent may be a number, the same at every row:
 `SELECT x, jvp(sin(x), t.x, 1) AS dx FROM t` is `cos(x)`, the derivative of
-an expression row by row, ddx writing the tangent table itself (the table's
-dims, the number under the column's name).
+an expression row by row. The program writes the number into its plan beside
+each `wrt` value, so there is no tangent table to register, join or check,
+and rows that share their dims, or a table with none (a bare list of depths
+`t(x)`), are no obstacle. The number is part of the key the program is kept
+under.
+
+Along numbers, one `SELECT` may hold any number of directions:
+`jvp(f, p.a, 1) AS da, jvp(f, p.b, 1) AS db` is each row's gradient of `f`, its
+row of the Jacobian, and over a `grad` column a row of a Hessian, where each
+output row depends on one row of `p`: `f` computed row by row, or a loss that
+sums over independent fits. A number moves every row at once, so where rows mix
+(a weight table `w(i, val)` under one loss) it is the sum over them, `H·1`; for
+an entry of its own, cross join the rows with a direction id and push a one-hot
+table forward. The `SELECT`'s calls are one program.
+Each relation's dual carries a tangent per direction beside values it computes
+once, so the query's tables are read, joined and grouped once however many
+there are. In the outer chain of projections, filters, sorts and aggregates,
+only the `(expression, direction)` pairs the calls ask for are differentiated
+and emitted. One that ddx cannot give is refused only if a call asks for
+it, and a `SELECT DISTINCT` with a `jvp` is refused, since it would compare the
+expressions, not their tangents.
 
 `ddx_ad::rewrite(&mut backend, &programs, statements, dialect)` is the whole
 of it, on any `Backend` that can also plan SQL (`plan_sql`). It finds the calls of
@@ -1411,10 +1430,10 @@ several statements, each a `Derivative`: `Grad`, `Vjp` with its cotangent,
 or `Jvp` with its tangent, a query or a number. It plans one program per
 distinct derivative: per objective for `grad`, per objective and cotangent
 for `vjp` (so statements updating different tables pay for one backward
-pass), per `SELECT`, columns and tangent for `jvp`, whose `f` is the
-`SELECT` with each `jvp(e, …)` written `e`. For each in turn it plans the
-query on the engine, builds the program, registers its cotangent or tangent
-as the program's input table and runs it. A query whose CTEs read one
+pass), per `SELECT` for `jvp`, whose `f` is the `SELECT` with each
+`jvp(e, …)` written `e`. For each in turn it plans the query on the engine,
+builds the program, registers its cotangent or tangent as the program's input
+table (a number needs none) and runs it. A query whose CTEs read one
 another more than once is planned in pieces: an engine inlines a CTE at
 every read, so a model whose layers each read the last twice would reach
 the engine's optimizer and ddx at a size exponential in its depth (a GPT's

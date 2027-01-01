@@ -33,8 +33,11 @@ pub(crate) enum Answer<'a> {
         column: &'a str,
     },
     /// A `jvp` call's: its program's value, `f`'s columns then their
-    /// tangents.
-    Value(&'a OutputTable),
+    /// tangents, and which of its directions the call is along.
+    Value {
+        value: &'a OutputTable,
+        direction: usize,
+    },
 }
 
 impl Calls {
@@ -140,56 +143,68 @@ impl Calls {
                 .insert(*end, ExcludeSelectItem::Multiple(excluded));
         }
         for (s, &at) in self.selects.iter().enumerate() {
-            let mine: Vec<(usize, &str, &str, Option<Reuse>)> = self
-                .calls
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| match &c.site {
-                    Site::Tangent {
-                        select,
-                        hidden,
-                        name,
-                        reuse,
-                    } if *select == s => Some((i, hidden.as_str(), name.as_str(), *reuse)),
-                    _ => None,
-                })
-                .collect();
-            let Answer::Value(value) = answer(mine[0].0)? else {
-                return Err(AdError::Internal(
-                    "a jvp call answered with a gradient".into(),
-                ));
-            };
+            let mut mine: Vec<(usize, &str, &str, Option<Reuse>)> = Vec::new();
+            // The program the SELECT's calls share.
+            let mut shared: Option<&OutputTable> = None;
+            for (i, c) in self.calls.iter().enumerate() {
+                let Site::Tangent {
+                    select,
+                    hidden,
+                    name,
+                    reuse,
+                } = &c.site
+                else {
+                    continue;
+                };
+                if *select != s {
+                    continue;
+                }
+                let Answer::Value { value, direction } = answer(i)? else {
+                    return Err(AdError::Internal(
+                        "a jvp call answered with a gradient".into(),
+                    ));
+                };
+                shared = Some(value);
+                mine.push((direction, hidden, name, *reuse));
+            }
+            let value = shared.expect("each SELECT has a call");
             let own = &value.columns[..value.columns.len() - value.tangents.len()];
-            let tangent_of = |c: &String| {
-                value
+            let tangent_of = |c: &String, along: usize| -> Result<Expr> {
+                let refused = value.refused.iter().find(|(r, k, _)| r == c && *k == along);
+                if let Some((_, _, why)) = refused {
+                    return Err(why.clone());
+                }
+                Ok(value
                     .tangents
                     .iter()
-                    .find(|t| &t.column == c)
-                    .map_or_else(zero, |t| Expr::Identifier(quoted(&t.tangent)))
+                    .find(|t| &t.column == c && t.direction == along)
+                    .map_or_else(zero, |t| Expr::Identifier(quoted(&t.tangent))))
             };
             // A call whose expression repeats an earlier column is the
             // tangent of that column, where the call was ([`Reuse`]).
-            let reused = |at: usize| {
-                mine.iter().filter_map(move |(_, _, name, reuse)| {
-                    let r = (*reuse)?;
-                    (r.at == at).then(|| SelectItem::ExprWithAlias {
-                        expr: tangent_of(&own[r.column]),
-                        alias: quoted(name),
-                    })
-                })
+            let reused = |at: usize, projection: &mut Vec<SelectItem>| -> Result<()> {
+                for (along, _, name, reuse) in &mine {
+                    if let Some(r) = reuse.filter(|r| r.at == at) {
+                        projection.push(SelectItem::ExprWithAlias {
+                            expr: tangent_of(&own[own.len() - r.column], *along)?,
+                            alias: quoted(name),
+                        });
+                    }
+                }
+                Ok(())
             };
             let mut projection = Vec::new();
             for (i, c) in own.iter().enumerate() {
-                projection.extend(reused(i));
+                reused(own.len() - i, &mut projection)?;
                 projection.push(match mine.iter().find(|(_, h, _, _)| h == c) {
-                    Some((_, _, name, _)) => SelectItem::ExprWithAlias {
-                        expr: tangent_of(c),
+                    Some((along, _, name, _)) => SelectItem::ExprWithAlias {
+                        expr: tangent_of(c, *along)?,
                         alias: quoted(name),
                     },
                     None => SelectItem::UnnamedExpr(Expr::Identifier(quoted(c))),
                 });
             }
-            projection.extend(reused(own.len()));
+            reused(0, &mut projection)?;
             let from = TableWithJoins {
                 relation: table(ObjectName::from(vec![quoted(&value.step)]), None),
                 joins: Vec::new(),

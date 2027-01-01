@@ -296,7 +296,8 @@ impl Tangent {
 /// written by `step`. A gradient's `columns` are the table's dims,
 /// then its `wrt` values, named as in the table, each holding the gradient:
 /// `0` where none reached, `NULL` where the value itself is `NULL`. For a jvp
-/// program, `tangents` says which column holds each column's tangent.
+/// program, `tangents` says which column holds each tangent it computed: in
+/// SQL, only those a `jvp` call asks for.
 #[pyclass(
     frozen,
     eq,

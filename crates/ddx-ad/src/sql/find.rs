@@ -92,10 +92,11 @@ pub(crate) enum Tangent {
     /// the `wrt` table, its dims then a tangent under each column's name.
     Query(Box<Query>),
     /// The same number at every row: `jvp(sin(x), t.x, 1)` is the derivative
-    /// of `sin(x)` with respect to `x`, row by row. `table` is the `wrt`
-    /// table as the statement writes it, quotes included, so that SQL ddx
-    /// writes over its rows names the table the statement means.
-    Literal { value: f64, table: String },
+    /// of `sin(x)` with respect to `x`, row by row. The program writes it
+    /// into its plan ([`crate::jvp::jvp_along`]), so there is no table to
+    /// seed, and one program takes the calls of a `SELECT` along any number
+    /// of them.
+    Literal(f64),
 }
 
 /// The derivative a call asks for: a transformation applied to a function
@@ -170,6 +171,40 @@ impl Derivative {
             _ => None,
         }
     }
+
+    /// The number a `jvp` pushes forward, if its tangent is one.
+    pub(crate) fn number(&self) -> Option<f64> {
+        match self {
+            Derivative::Jvp {
+                tangent: Tangent::Literal(v),
+                ..
+            } => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Can one program compute this `jvp` and `other`, of one query? Along
+    /// numbers it takes any number of directions; along a table only that
+    /// one, of the same columns, since a program joins one tangent table to
+    /// each table.
+    pub(super) fn joins(&self, other: &Derivative) -> bool {
+        match (self, other) {
+            (
+                Derivative::Jvp {
+                    wrt: u, tangent: x, ..
+                },
+                Derivative::Jvp {
+                    wrt: v, tangent: y, ..
+                },
+            ) => {
+                matches!((x, y), (Tangent::Literal(_), Tangent::Literal(_)))
+                    || (x == y
+                        && u.len() == v.len()
+                        && u.iter().zip(v).all(|(a, b)| same_column(a, b)))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// One `grad`, `vjp` or `jvp` call: a column of a `SELECT`.
@@ -227,8 +262,9 @@ pub(super) enum Site {
 }
 
 /// A `jvp` call whose expression `f` writes once, as another column: that
-/// column's position among `f`'s columns, and where the call's own column
-/// goes among them (before the column at `at`, or last).
+/// column among `f`'s columns, and the one the call's own column goes before.
+/// Both are counted from the end (1 is the last column, and 0, for `at`, past
+/// it), since what a `*` before them expands to is the engine's to say.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Reuse {
     pub(super) column: usize,
@@ -355,10 +391,7 @@ impl Found<'_> {
             Transform::Jvp => {
                 let last = args[args.len() - 1];
                 let tangent = match literal(last) {
-                    Some(value) => Tangent::Literal {
-                        value,
-                        table: String::new(),
-                    },
+                    Some(value) => Tangent::Literal(value),
                     None => Tangent::Query(Box::new(self.relation(kind, last)?)),
                 };
                 self.tangent_call(function, select, columns, tangent)
@@ -479,12 +512,16 @@ impl Found<'_> {
         function: &Function,
         select: &Select,
         columns: &[&Expr],
-        mut tangent: Tangent,
+        tangent: Tangent,
     ) -> Result<Call> {
-        let (table, written, names) = one_tables_columns(Transform::Jvp, columns)?;
-        if let Tangent::Literal { table, .. } = &mut tangent {
-            *table = written;
+        if select.distinct.is_some() {
+            return Err(AdError::NotImplemented(
+                "jvp(…) in a SELECT DISTINCT: its rows are told apart by the expressions, not \
+                 their tangents; write SELECT DISTINCT over a CTE holding the jvp"
+                    .into(),
+            ));
         }
+        let (table, names) = one_tables_columns(columns)?;
         let at = select_at(select)?;
         let index = match self.selects.iter().position(|&s| s == at) {
             Some(i) => i,
@@ -498,6 +535,26 @@ impl Found<'_> {
             .iter()
             .filter(|c| matches!(c.site, Site::Tangent { select, .. } if select == index))
             .count();
+        let name = tangent_name(select, function)?;
+        // A name ddx gave it, which another column has.
+        let same = |item: &&SelectItem| match item {
+            SelectItem::ExprWithAlias { alias, .. } => alias.value.eq_ignore_ascii_case(&name),
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) => id.value.eq_ignore_ascii_case(&name),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts
+                .last()
+                .is_some_and(|id| id.value.eq_ignore_ascii_case(&name)),
+            SelectItem::UnnamedExpr(Expr::Function(f)) => {
+                jvp_expr(item).is_some()
+                    && tangent_name(select, f).is_ok_and(|n| n.eq_ignore_ascii_case(&name))
+            }
+            _ => false,
+        };
+        if unnamed_column(select, function) && select.projection.iter().filter(same).count() > 1 {
+            return Err(AdError::InvalidPlan(format!(
+                "a jvp(…) column and another of its SELECT are both named `{name}`; name each: \
+                 jvp(…) AS name"
+            )));
+        }
         Ok(Call {
             derivative: Derivative::Jvp {
                 // Written once every call is found (`write_jvp_queries`).
@@ -512,7 +569,7 @@ impl Found<'_> {
             site: Site::Tangent {
                 select: index,
                 hidden: format!("__ddx_jvp_{earlier}"),
-                name: tangent_name(select, function)?,
+                name,
                 reuse: None,
             },
         })
@@ -520,8 +577,9 @@ impl Found<'_> {
 
     /// Write each `jvp` call's query: its `SELECT`, after the CTEs it reads,
     /// with each `jvp(e, …)` in it written `e` under the call's hidden name.
-    /// One `SELECT`'s calls must push forward along the same columns and
-    /// tangent, since their program has one tangent.
+    /// One `SELECT`'s calls must each be along a number, or all along the
+    /// same columns and tangent, since a program joins one tangent table to
+    /// each table.
     fn write_jvp_queries(&mut self, found: &[(Transform, Function, Option<Select>)]) -> Result<()> {
         let recursive = self.query.with.as_ref().is_some_and(|w| w.recursive);
         for (index, &at) in self.selects.iter().enumerate() {
@@ -575,12 +633,11 @@ impl Found<'_> {
                 match &along {
                     None => along = Some(call.derivative.clone()),
                     Some(first) => {
-                        if !same_columns(first.wrt(), call.derivative.wrt())
-                            || tangent_of(first) != tangent_of(&call.derivative)
-                        {
+                        if !first.joins(&call.derivative) {
                             return Err(AdError::NotImplemented(
                                 "jvp(…) columns of one SELECT along different columns or \
-                                 tangents; push forward along each in a SELECT of its own"
+                                 tangents, unless every tangent is a number; push forward \
+                                 along each in a SELECT of its own"
                                     .into(),
                             ));
                         }
@@ -592,12 +649,14 @@ impl Found<'_> {
     }
 }
 
-/// The number `arg` is, if it is a numeric literal (`1`, `-0.5`): a
-/// tangent the same at every row.
+/// The number `arg` is, if it is a finite numeric literal (`1`, `-0.5`): a
+/// tangent the same at every row. One that overflows (`1e999`) is no number.
 fn literal(arg: &Expr) -> Option<f64> {
     match arg {
         Expr::Value(v) => match &v.value {
-            ddx_core::sqlparser::ast::Value::Number(n, _) => n.parse().ok(),
+            ddx_core::sqlparser::ast::Value::Number(n, _) => {
+                n.parse().ok().filter(|v: &f64| v.is_finite())
+            }
             _ => None,
         },
         Expr::UnaryOp {
@@ -606,19 +665,6 @@ fn literal(arg: &Expr) -> Option<f64> {
         } => literal(expr).map(|v| -v),
         _ => None,
     }
-}
-
-/// A `jvp` derivative's tangent.
-fn tangent_of(d: &Derivative) -> Option<&Tangent> {
-    match d {
-        Derivative::Jvp { tangent, .. } => Some(tangent),
-        _ => None,
-    }
-}
-
-/// Do `a` and `b` name the same columns, in order, case aside?
-pub(super) fn same_columns(a: &[ColumnRef], b: &[ColumnRef]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_column(x, y))
 }
 
 /// Do `a` and `b` name the same column of the same table, case aside?
@@ -631,41 +677,40 @@ pub(super) fn same_column(a: &ColumnRef, b: &ColumnRef) -> bool {
 /// `f`'s `jvp` columns (`__ddx_jvp_{k}`) that repeat a column before them,
 /// taken out of `f`, by their names: DuckDB's Substrait producer drops a
 /// column that repeats another (`SELECT x AS a, x AS b`), so `f` writes each
-/// expression once. Not with a wildcard, whose columns are not its items.
+/// expression once. Not one that repeats a column before a wildcard, whose
+/// columns are not its items.
 fn write_repeats_once(f: &mut Select) -> HashMap<String, Reuse> {
     let mut reuses = HashMap::new();
-    if f.projection.iter().any(|i| {
-        matches!(
-            i,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-        )
-    }) {
-        return reuses;
-    }
-    // Nor with `GROUP BY 3`, which names a column by its position.
+    // `GROUP BY 3` names a column by its position, so the first three stay.
+    let mut positions = 0;
     if let GroupByExpr::Expressions(keys, _) = &f.group_by {
-        let positional = |k: &Expr| {
-            matches!(
-                k,
-                Expr::Value(ValueWithSpan {
-                    value: Value::Number(..),
-                    ..
-                })
-            )
-        };
-        if keys.iter().any(positional) {
-            return reuses;
+        for k in keys {
+            if let Expr::Value(ValueWithSpan {
+                value: Value::Number(n, _),
+                ..
+            }) = k
+            {
+                positions = positions.max(n.parse().unwrap_or(usize::MAX));
+            }
         }
     }
     let expr = |item: &SelectItem| match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
         _ => None,
     };
+    let wildcard = |i: &SelectItem| {
+        matches!(
+            i,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    let known = f.projection.iter().rposition(wildcard).map_or(0, |i| i + 1);
     let mut kept: Vec<SelectItem> = Vec::new();
     for item in std::mem::take(&mut f.projection) {
         if let SelectItem::ExprWithAlias { expr: e, alias } = &item {
-            if alias.value.starts_with("__ddx_jvp_") {
-                if let Some(column) = kept.iter().position(|k| expr(k).as_ref() == Some(e)) {
+            if alias.value.starts_with("__ddx_jvp_") && kept.len() >= positions {
+                let repeated = kept.iter().rposition(|k| expr(k).as_ref() == Some(e));
+                if let Some(column) = repeated.filter(|&c| c >= known) {
                     let at = kept.len();
                     reuses.insert(alias.value.clone(), Reuse { column, at });
                     continue;
@@ -673,6 +718,10 @@ fn write_repeats_once(f: &mut Select) -> HashMap<String, Reuse> {
             }
         }
         kept.push(item);
+    }
+    for r in reuses.values_mut() {
+        r.column = kept.len() - r.column;
+        r.at = kept.len() - r.at;
     }
     f.projection = kept;
     reuses
@@ -1060,10 +1109,10 @@ fn table_name(name: &ObjectName) -> String {
 }
 
 /// A `jvp` call's columns, all of one table: the table, its parts joined by
-/// `.` unquoted and as the call writes it, and the columns' names.
-fn one_tables_columns(kind: Transform, columns: &[&Expr]) -> Result<(String, String, Vec<String>)> {
-    let usage = kind.usage();
-    let mut table: Option<(String, String)> = None;
+/// `.` unquoted, and the columns' names.
+fn one_tables_columns(columns: &[&Expr]) -> Result<(String, Vec<String>)> {
+    let usage = Transform::Jvp.usage();
+    let mut table: Option<String> = None;
     let mut names = Vec::with_capacity(columns.len());
     for e in columns {
         let Expr::CompoundIdentifier(parts) = e else {
@@ -1082,23 +1131,19 @@ fn one_tables_columns(kind: Transform, columns: &[&Expr]) -> Result<(String, Str
             .collect::<Vec<_>>()
             .join(".");
         match &table {
-            Some((first, _)) if !first.eq_ignore_ascii_case(&t) => {
-                return Err(AdError::NotImplemented(format!(
-                    "{}(…) takes columns of one table, so its tangent is shaped like that \
-                     table; call it once per table",
-                    kind.name(),
-                )))
+            Some(first) if !first.eq_ignore_ascii_case(&t) => {
+                return Err(AdError::NotImplemented(
+                    "jvp(…) takes columns of one table, so its tangent is shaped like that \
+                     table; call it once per table"
+                        .into(),
+                ))
             }
             Some(_) => {}
-            None => {
-                let written = ObjectName::from(prefix.to_vec()).to_string();
-                table = Some((t, written));
-            }
+            None => table = Some(t),
         }
         names.push(column.value.clone());
     }
-    let (table, written) = table.expect("one column at least");
-    Ok((table, written, names))
+    Ok((table.expect("one column at least"), names))
 }
 
 /// The select item a `jvp` call is: the call, maybe under an alias.

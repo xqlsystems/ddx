@@ -700,6 +700,7 @@ mod tests {
                 of: crate::tables::Of::Output,
                 columns: vec!["x".into()],
                 tangents: Vec::new(),
+                refused: Vec::new(),
             },
         }
     }

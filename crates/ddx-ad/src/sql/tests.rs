@@ -66,12 +66,15 @@ fn rewritten(calls: &Calls) -> String {
             crate::tables::Tangent {
                 column: "l".into(),
                 tangent: "t0".into(),
+                direction: 0,
             },
             crate::tables::Tangent {
                 column: "__ddx_jvp_0".into(),
                 tangent: "t1".into(),
+                direction: 0,
             },
         ],
+        refused: Vec::new(),
     };
     value.columns.retain(|c| !reused.contains(&c.as_str()));
     value
@@ -102,7 +105,10 @@ fn rewritten(calls: &Calls) -> String {
     calls
         .rewrite(&|i| {
             Ok(match calls.calls[i].derivative.transform() {
-                Transform::Jvp => Answer::Value(Box::leak(Box::new(value.clone()))),
+                Transform::Jvp => Answer::Value {
+                    value: Box::leak(Box::new(value.clone())),
+                    direction: 0,
+                },
                 _ => Answer::Gradient {
                     step: Box::leak(steps[i].clone().into_boxed_str()),
                     dims: vec!["i"],
@@ -422,14 +428,43 @@ fn a_tangent_is_a_column_of_its_select_s_rows() {
 }
 
 #[test]
-fn a_repeated_jvp_is_kept_under_a_positional_group_by() {
-    // `GROUP BY 1` names a column by position: taking out the repeat would
+fn a_repeated_jvp_is_kept_where_a_positional_group_by_or_a_wildcard_follows() {
+    // `GROUP BY 4` names a column by position: taking out the repeat would
     // move the columns after it.
     let sql = "WITH dw AS (SELECT i, 0.5 AS val FROM w) \
-               SELECT n, SUM(val) AS l, jvp(SUM(val), w.val, dw) AS dl FROM w GROUP BY 1";
-    let found = find(sql);
-    let f = found.calls[0].derivative.of().to_string();
+               SELECT n, SUM(val) AS l, jvp(SUM(val), w.val, dw) AS dl, g FROM w GROUP BY 1, 4";
+    let of = |sql: &str| find(sql).calls[0].derivative.of().to_string();
+    let f = of(sql);
     assert!(f.contains("SUM(val) AS \"__ddx_jvp_0\""), "{f}");
+    // Nothing after it moves.
+    let f = of(&sql.replace(", 4", ""));
+    assert!(!f.contains("__ddx_jvp_0"), "{f}");
+    // What a wildcard after a repeat expands to is not known, so neither is
+    // where the repeat was.
+    let twice = "jvp(val * val, w.val, 1) AS a, jvp(val * val, w.r, 1) AS b";
+    let f = of(&format!("SELECT {twice}, * FROM w"));
+    assert!(f.contains("__ddx_jvp_1"), "{f}");
+    let f = of(&format!("SELECT *, {twice} FROM w"));
+    assert!(!f.contains("__ddx_jvp_1"), "{f}");
+}
+
+#[test]
+fn an_unnamed_jvp_named_as_another_column_is_refused() {
+    for columns in [
+        "jvp(f, p.a, 1), jvp(f, p.b, 1)",
+        "jvp(f, p.a, 1), jvp(f, p.a, 1)",
+        "jvp(f, p.a, 1), jvp(f, p.b, 1) AS f_tangent",
+        "jvp(f, p.b, 1) AS f_tangent, jvp(f, p.a, 1)",
+        "p.a AS f_tangent, jvp(f, p.a, 1)",
+        "f_tangent, jvp(f, p.a, 1)",
+        "p.f_tangent, jvp(f, p.a, 1)",
+    ] {
+        let e = Calls::find(&format!("SELECT {columns} FROM p"), &GenericDialect {})
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("both named `f_tangent`; name each"), "{e}");
+    }
+    find("SELECT jvp(f, p.a, 1), jvp(f, p.b, 1) AS g FROM p");
 }
 
 #[test]
@@ -483,6 +518,7 @@ fn built(planned: &mut Derivatives, inputs: Vec<InputTable>) -> Job {
             of: crate::tables::Of::Output,
             columns: Vec::new(),
             tangents: Vec::new(),
+            refused: Vec::new(),
         },
         gradients: Vec::new(),
     }));
@@ -538,12 +574,14 @@ fn a_call_inside_another_s_query_is_a_job_before_it_and_its_query_reads_it() {
             of: crate::tables::Of::Output,
             columns: vec!["l".into()],
             tangents: Vec::new(),
+            refused: Vec::new(),
         },
         gradients: vec![OutputTable {
             step: "__ddx_1_grad_0_w".into(),
             of: crate::tables::Of::Table(vec!["w".into()]),
             columns: vec!["i".into(), "val".into()],
             tangents: Vec::new(),
+            refused: Vec::new(),
         }],
     }));
     let second = planned.next().unwrap().unwrap();
@@ -573,12 +611,15 @@ fn a_tangent_column_is_named_after_its_column_and_never_twice() {
             crate::tables::Tangent {
                 column: "l".into(),
                 tangent: "__ddx_tangent_0".into(),
+                direction: 0,
             },
             crate::tables::Tangent {
                 column: "l_tangent".into(),
                 tangent: "__ddx_tangent_1".into(),
+                direction: 0,
             },
         ],
+        refused: Vec::new(),
     };
     assert_eq!(
         value.query(),
@@ -595,39 +636,28 @@ fn a_number_is_a_tangent_the_same_at_every_row() {
         panic!("{:?}", found.calls[0].derivative)
     };
     assert_eq!(wrt, &vec![ColumnRef::new("t", "x")]);
-    assert_eq!(
-        tangent,
-        &Tangent::Literal {
-            value: 1.0,
-            table: "t".into()
-        }
-    );
+    assert_eq!(tangent, &Tangent::Literal(1.0));
     let negative = find("SELECT jvp(sin(x), t.x, -0.5) AS dx FROM t");
     assert!(matches!(
         &negative.calls[0].derivative,
-        Derivative::Jvp { tangent: Tangent::Literal { value: v, .. }, .. } if *v == -0.5
+        Derivative::Jvp { tangent: Tangent::Literal(v), .. } if *v == -0.5
     ));
-    // Its tangent table is the table's own dims, with the number under the
-    // column's name.
-    let mut planned = Derivatives::plan(
-        &["SELECT x, jvp(sin(x), t.x, 1) AS dx FROM t"],
+    // The number is in the program, so it is in the key the program is kept
+    // under: along 2 is another program than along 1.
+    let key = |sql: &str| {
+        let planned = Derivatives::plan(&[sql], &GenericDialect {}).unwrap();
+        planned.next().unwrap().unwrap().derivative
+    };
+    let one = key("SELECT jvp(sin(x), t.x, 1) AS dx FROM t");
+    assert_eq!(one, key("SELECT jvp(sin(x), t.x, 1.0) AS dx FROM t"));
+    assert_ne!(one, key("SELECT jvp(sin(x), t.x, 2) AS dx FROM t"));
+    // One that overflows is not a number, and is refused.
+    let e = Calls::find(
+        "SELECT jvp(sin(x), t.x, 1e999) AS dx FROM t",
         &GenericDialect {},
     )
-    .unwrap();
-    let input = InputTable {
-        name: "__ddx_1_tangent_0_t".into(),
-        of: crate::tables::Of::Table(vec!["t".into()]),
-        columns: vec!["i".into(), "x".into()],
-        keys: 1,
-    };
-    let job = built(&mut planned, vec![input.clone()]);
-    assert_eq!(
-        planned.seeds(&job).unwrap(),
-        vec![(
-            input.name,
-            "SELECT \"i\", CAST(1.0 AS DOUBLE) AS \"x\" FROM t".into()
-        )]
-    );
+    .unwrap_err();
+    assert!(e.to_string().contains("name of its tangent"), "{e}");
     // A cotangent is a relation, never a number.
     let e = Calls::find(
         "WITH f AS (SELECT x AS y FROM t) SELECT vjp(f, x, 1) FROM t",
@@ -674,11 +704,6 @@ fn a_filter_on_a_column_a_merged_program_differentiates_is_not_pushed() {
 fn sql_ddx_writes_over_a_table_names_it_as_the_statement_does() {
     // A quoted name keeps its quotes, and an unquoted one stays unquoted,
     // for the engine to fold as it folds the statement's.
-    let found = find("SELECT i, jvp(val * val, \"W\".val, 1) AS d FROM \"W\"");
-    assert!(matches!(
-        &found.calls[0].derivative,
-        Derivative::Jvp { tangent: Tangent::Literal { table, .. }, .. } if table == "\"W\""
-    ));
     let sql = "WITH loss AS (SELECT SUM(val) AS l FROM \"W\") \
                SELECT i, grad(loss, val) AS g FROM \"W\" WHERE i < 2";
     let planned = Derivatives::plan(&[sql], &GenericDialect {}).unwrap();

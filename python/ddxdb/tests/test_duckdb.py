@@ -439,6 +439,31 @@ def test_jvp_along_a_number_is_the_derivative_row_by_row(ad, con):
     assert [d for _, _, d in rows] == pytest.approx([math.cos(v) for _, v, _ in rows])
 
 
+def test_jvps_along_several_numbers_are_a_row_of_the_jacobian(ad, con):
+    # DuckDB drops a column that repeats another, and `*` hides how many there
+    # are before it.
+    con.execute("CREATE TABLE p AS FROM (VALUES (1.0::DOUBLE, 0.5::DOUBLE), (2.0, 0.25)) t(a, b)")
+    f = "p.a * exp(-p.b * p.a)"
+    calls = f"jvp({f}, p.a, 1) AS da, jvp({f}, p.b, 1) AS db"
+    want = [(math.exp(-b * a) * (1 - a * b), -a * a * math.exp(-b * a)) for a, b in [(1.0, 0.5), (2.0, 0.25)]]
+    for sql in (f"SELECT p.a, {calls} FROM p ORDER BY 1", f"SELECT *, {calls} FROM p ORDER BY 1"):
+        rows = ad.sql(con, sql).fetchall()
+        assert [r[-2:] for r in rows] == [pytest.approx(w) for w in want]
+    grouped = "SELECT a, jvp(SUM(a * b), p.a, 1) AS x, jvp(SUM(a * b), p.b, 1) AS y FROM p GROUP BY 1 ORDER BY 1"
+    assert ad.sql(con, grouped).fetchall() == [(1.0, 0.5, 1.0), (2.0, 0.25, 2.0)]
+
+
+@pytest.mark.parametrize("columns", ['"__ddx_jvp_0"', "*"])
+def test_a_column_named_like_a_jvp_call_s_is_an_error(ad, con, columns):
+    # DuckDB allows two columns of one name, so the tangent could be read from
+    # the wrong one.
+    statement = f"""WITH r AS (SELECT val, 2 * val AS "__ddx_jvp_0" FROM w),
+        s AS (SELECT {columns}, jvp(val * val, w.val, 1) AS d FROM r)
+        SELECT SUM(d) AS d FROM s"""
+    with pytest.raises(Exception, match="named `__ddx_jvp_0`"):
+        ad.sql(con, statement)
+
+
 @pytest.mark.xfail(
     strict=True,
     reason="DuckDB plans an uncorrelated EXISTS as a cross join with a LIMIT 1, which ddx-ad refuses "
