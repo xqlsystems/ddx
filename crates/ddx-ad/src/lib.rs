@@ -103,6 +103,7 @@ mod sql;
 mod tables;
 mod tangent;
 mod to_sql;
+mod totals;
 mod transpose;
 
 // Public only with the `internals` feature (see the crate docs).

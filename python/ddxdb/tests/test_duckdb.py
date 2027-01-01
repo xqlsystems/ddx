@@ -944,6 +944,22 @@ def test_a_statement_that_does_not_read_its_loss_does_not_compute_it(ad, con, mo
         assert len(made) == 1 and "_grad_" in made[0]
 
 
+@pytest.mark.parametrize(
+    "loss, by_hand",
+    [
+        ("sqrt(SUM(val * val))", lambda v: v / math.sqrt(5.25)),
+        ("AVG(val * val)", lambda v: 2 * v / 3),
+        ("SUM(val * val) / SUM(i)", lambda v: 2 * v / 3),
+        # The window is over the loss's one row, not over its groups.
+        ("SUM(val * val) / COUNT(*) * ROW_NUMBER() OVER ()", lambda v: 2 * v / 3),
+        ("SUM(SUM(val * val)) OVER (ORDER BY COUNT(*))", lambda v: 2 * v),
+    ],
+)
+def test_a_loss_computed_from_its_gradient_s_groups(ad, con, loss, by_hand):
+    got = dict(pairs(ad.sql(con, GRAD.replace("SUM(val * val * val)", loss))))
+    assert got == pytest.approx({i: by_hand(v) for i, v in enumerate([1.0, -2.0, 0.5])})
+
+
 def test_an_sql_call_reads_the_connection_s_catalog_once(ad, con, monkeypatch):
     con.execute("CREATE VIEW v AS SELECT i, val * 2 AS val FROM w")
     statements = [

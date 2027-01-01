@@ -33,8 +33,9 @@ use substrait::proto::rel::RelType;
 use substrait::proto::rel_common::{Emit, EmitKind};
 use substrait::proto::set_rel::SetOp;
 use substrait::proto::{
-    r#type, AggregateFunction, AggregateRel, Expression, FetchRel, FilterRel, FunctionArgument,
-    JoinRel, NamedStruct, Plan, PlanRel, ProjectRel, ReadRel, Rel, RelCommon, RelRoot, SetRel,
+    r#type, AggregateFunction, AggregateRel, CrossRel, Expression, FetchRel, FilterRel,
+    FunctionArgument, JoinRel, NamedStruct, Plan, PlanRel, ProjectRel, ReadRel, Rel, RelCommon,
+    RelRoot, SetRel,
 };
 
 use crate::error::{AdError, Result};
@@ -140,6 +141,17 @@ pub fn join(left: Rel, right: Rel, condition: Expression, kind: JoinType) -> Rel
             right: Some(Box::new(right)),
             expression: Some(Box::new(condition)),
             r#type: kind as i32,
+            ..Default::default()
+        }))),
+    }
+}
+
+/// Every row of `left` beside every row of `right`.
+pub fn cross(left: Rel, right: Rel) -> Rel {
+    Rel {
+        rel_type: Some(RelType::Cross(Box::new(CrossRel {
+            left: Some(Box::new(left)),
+            right: Some(Box::new(right)),
             ..Default::default()
         }))),
     }

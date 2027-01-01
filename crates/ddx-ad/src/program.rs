@@ -162,9 +162,9 @@ pub struct BackwardProgram {
     pub forward_steps: Vec<Step>,
     /// The cotangents, then the gradients.
     pub backward_steps: Vec<Step>,
-    /// The query's output, under its own column names. (A program
-    /// [`crate::rewrite`] builds writes no such table, since a statement
-    /// reads only its gradients.)
+    /// The query's output, under its own column names. (A statement reads
+    /// only its gradients, so no step writes this table for
+    /// [`crate::rewrite`], or for [`crate::prepare_with`] without `primals`.)
     pub value: OutputTable,
     /// One per `wrt` table, [`Of::Table`]: its dims, then each `wrt`
     /// value's gradient under the value's name.
@@ -301,8 +301,8 @@ impl Options {
     }
 
     /// If `unread`, leave the query's value out of a [`grad_with`] or
-    /// [`vjp_with`] program, because nothing reads it: no step writes [`BackwardProgram::value`],
-    /// and none computes what only it needs.
+    /// [`vjp_with`] program, because nothing reads it: no step writes
+    /// [`BackwardProgram::value`], and none computes what only it needs.
     pub(crate) fn value_unread(mut self, unread: bool) -> Self {
         self.value_unread = unread;
         self
@@ -383,11 +383,11 @@ pub(crate) fn readable(table: &[String]) -> String {
 /// [`Differentiable`]).
 ///
 /// As in JAX, this is [`vjp`] with the cotangent 1, and ddx builds it that
-/// way: one code path for both, with the 1 written into the plan rather than
-/// read from an input table, so a `grad` program has no input to register
-/// and none to check. Only a loss that is a constant times an ungrouped
-/// aggregate skips a step: its rows are seeded with the constant, without
-/// reading whether the loss is NULL.
+/// way, with the 1 written into the plan rather than read from an input
+/// table, so a `grad` program has no input to register and none to check.
+/// The exception is a loss that is a constant times an ungrouped aggregate,
+/// plus a constant: its rows are seeded with the constant, without reading
+/// whether the loss is NULL.
 ///
 /// Each [`ColumnRef`] names a table as [`ColumnRef::table`] describes, and a
 /// column of it, case-insensitively.
@@ -509,7 +509,7 @@ fn build(ddx: &Ddx, f: &Forward, seed: Seed, options: &Options) -> Result<Backwa
     let (inputs, cotangent_check) = match seed {
         Seed::One => {
             let col = scalar_output(f)?;
-            if let Some((n, c, k)) = plain_aggregate(f, col) {
+            if let Some((n, c, k)) = scaled_aggregate(f, col) {
                 t.saved(n, &[c], Cotangent::Constant(k))?;
             } else {
                 // A NULL loss does not move with anything in it, as with
@@ -547,6 +547,13 @@ fn build(ddx: &Ddx, f: &Forward, seed: Seed, options: &Options) -> Result<Backwa
         };
         let dims = f.saved[n].dims();
         let (rel, cols) = combine(&mut t, contribs, dims.len())?;
+        // Nothing else reads this aggregate, so its gradient's own GROUP BY
+        // computes it.
+        if options.value_unread && t.can_use_totals(n, &cols, &rel)? {
+            t.saved(n, &cols, Cotangent::OfTotals(Box::new(rel)))?;
+            drain(&mut t, &mut backward_steps);
+            continue;
+        }
         let names: Vec<String> = dims.iter().chain(&cols).map(|c| format!("c{c}")).collect();
         backward_steps.push(Step {
             name: cotangent_name(&f.namespace, n),
@@ -647,13 +654,13 @@ fn scalar_output(f: &Forward) -> Result<usize> {
 /// `col` is `k` times it plus a constant ([`linear`]), if the aggregate is
 /// over every row: `SUM(…)`, `-AVG(…)`, `SUM(…) / 2`. Then its cotangent is
 /// `k` without computing it: an aggregate with a rule ([`crate::reduce`]) is
-/// NULL only if no row counts, and one that does not count gets no gradient
-/// anyway.
+/// NULL only if its argument is NULL in every row, and those rows get no
+/// gradient anyway.
 ///
 /// A loss computed otherwise is NULL in other cases (`SUM(x) + SUM(y)` where
 /// every `y` is), and one a `HAVING` or `LIMIT` reads may have no row, so
 /// those read the loss.
-fn plain_aggregate(f: &Forward, mut col: usize) -> Option<(usize, usize, f64)> {
+fn scaled_aggregate(f: &Forward, mut col: usize) -> Option<(usize, usize, f64)> {
     let mut k = 1.0;
     let (slot, c) = loop {
         if f.output.refusals[col].is_some() {

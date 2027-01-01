@@ -340,6 +340,16 @@ impl Extensions {
         anchor
     }
 
+    /// The name behind `anchor`, as declared.
+    #[must_use]
+    pub fn name(&self, anchor: u32) -> Option<&str> {
+        let d = self
+            .declarations
+            .iter()
+            .find(|d| d.function_anchor == anchor)?;
+        Some(&d.name)
+    }
+
     /// The declarations, for a plan's `extensions` list: the input plan's,
     /// functions and otherwise, then those ddx added.
     #[must_use]

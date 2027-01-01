@@ -982,16 +982,32 @@ column, as `jax.grad` requires a scalar; anything else is an error that points
 at `vjp`. `vjp` reads the cotangent from a table the caller supplies, the
 program's one input table, keyed like the output.
 
-A NULL loss moves with nothing, so its seed is NULL rather than 1, which takes
-the loss to know. A loss that is one ungrouped aggregate is NULL only if none
-of its rows counts, and a row that does not count gets no gradient, so its rows
-are seeded with 1 and the backward pass does not read it. So is one that is
-`k` times an aggregate plus a constant (`-AVG(…)`, `SUM(…) / 2`), with `k`.
-(`vjp` could do the same with its cotangent; for now it reads the output.) The
-program still computes the loss, as its value, except where nothing reads that:
-a `grad` or `vjp` in a SQL statement (§4.8) leaves out the value, and whatever
-only the value needed. `prepare` keeps it, for `primals()`, unless its caller
-has no use for them, as the adapters' own `prepare`s do not.
+The backward pass reads the loss for its derivative (`1 / (2 sqrt(s))` of
+`sqrt(s)`) and for whether it is NULL, since a NULL loss moves with nothing. Two
+kinds of loss are not computed for that, the second only where nothing reads
+the loss's value:
+
+- `k` times one ungrouped aggregate plus a constant (`-AVG(…)`, `SUM(…) / 2`).
+  It is NULL only if none of its rows counts, and a row that does not count gets
+  no gradient, so its rows are seeded with `k`.
+- Arithmetic on ungrouped sums, counts and means of the same rows, one of which
+  depends on the `wrt` columns (`sqrt(SUM(…) / COUNT(*))`), and a `vjp`'s cotangent times either kind. Each
+  `wrt` table's gradient computes it: that `GROUP BY` has every one of those rows
+  in one group, so `SUM(…) OVER ()` of its groups' sums and counts gives the
+  loss's own. Gradients are linear in the seed, so they are summed with a seed of
+  1 and multiplied by the derivative once per group.
+
+The `1 / count` of an `AVG` is multiplied in the second way too. An extreme, a
+`DISTINCT` aggregate, a mean that the engine rounds, an aggregate that something
+else reads, or one of a saved aggregate's rows (whose gradient can have as many
+groups as rows) is computed first. So is one a `HAVING`, a `CASE` or an `abs`
+tests, since the groups' total can differ from it in the last bits, or one a
+window function reads.
+
+The program still computes the loss, as its value, except where nothing reads
+that: a `grad` or `vjp` in a SQL statement (§4.8) leaves out the value, and
+whatever only the value needed. `prepare` keeps it, for `primals()`, unless its
+caller has no use for them, as the adapters' own `prepare`s do not.
 
 **Dims and values.** A gradient has the shape of what it is taken with
 respect to, and ddx's version of shape is the XQL model (§1). A relation's

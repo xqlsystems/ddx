@@ -51,11 +51,10 @@ use substrait::proto::expression::window_function::Bound;
 use substrait::proto::expression::{RexType, WindowFunction};
 use substrait::proto::function_argument::ArgType;
 use substrait::proto::join_rel::JoinType;
-use substrait::proto::rel::RelType;
-use substrait::proto::{CrossRel, Expression, FunctionArgument, Rel};
+use substrait::proto::{Expression, FunctionArgument, Rel};
 
 use crate::elementwise::{depends, Elementwise};
-use crate::emit::{aggregate, join, project};
+use crate::emit::{aggregate, cross, join, project};
 use crate::error::{AdError, Result};
 use crate::expr::{
     as_number, call, field, fields_of, if_then, lit_f64, map_fields, null_f64, window,
@@ -63,6 +62,7 @@ use crate::expr::{
 use crate::forward::{subquery_rounds, width, Def, Forward, Input, Output, Region};
 use crate::functions::{Extensions, Function};
 use crate::reduce::{no_rule, reduce_rule, Linear, Reduce};
+use crate::totals::{reaches_tables, Factor};
 
 /// An input's cotangent from one place that reads it: the input's dims, then
 /// the cotangent of each of its columns in `cols`.
@@ -102,6 +102,9 @@ pub(crate) enum Cotangent {
     Rel(Box<Rel>),
     /// The same number for each, of an aggregate with no dims.
     Constant(f64),
+    /// The relation that computes it from the aggregate's one row, which
+    /// nothing else reads ([`Transposer::can_use_totals`]).
+    OfTotals(Box<Rel>),
 }
 
 impl<'a> Transposer<'a> {
@@ -190,6 +193,21 @@ impl<'a> Transposer<'a> {
         for (r, _) in reductions.iter_mut() {
             r.tolerant = jitters(self.f, &region, r.arg);
         }
+        // What every row of an ungrouped aggregate shares is multiplied in
+        // after each contribution's GROUP BY (see `crate::totals`).
+        let mut factor = Factor::default();
+        if let ([(r, i)], true) = (&mut reductions[..], saved.groupings.is_empty()) {
+            if r.form.shared && r.form.extreme.is_none() && reaches_tables(&region) {
+                factor.divide_by_count(r.arg);
+                r.form.shared = false;
+            }
+            if let Cotangent::OfTotals(cotangent) = &cotangent {
+                let args =
+                    self.cotangent_of_totals(&mut factor, n, &region, next, cotangent, *i)?;
+                next += args.len();
+                rel = project(rel, args);
+            }
+        }
         let mut counted: Vec<Reduction> = reductions.iter().map(|(r, _)| *r).collect();
         self.counts(&mut rel, &mut next, &mut counted, &keys);
 
@@ -202,6 +220,8 @@ impl<'a> Transposer<'a> {
                 self.join_on(rel, *c, keys, &key_positions, next, JoinType::Inner)?,
                 None,
             ),
+            // The cotangents are multiplied by it later.
+            Cotangent::OfTotals(_) => (rel, Some(1.0)),
             Cotangent::Constant(k) => (rel, Some(k)),
         };
         let mut seeds = Vec::new();
@@ -209,7 +229,8 @@ impl<'a> Transposer<'a> {
             let cotangent = constant.map_or_else(|| field(cotangent_at + i), lit_f64);
             seeds.push((r.arg, self.seed(r, cotangent)));
         }
-        self.region(&region, base, seeds)
+        self.region_once(&region, base, seeds, &factor)?;
+        self.windows()
     }
 
     /// Append to `rel` (`width` columns) the columns each reduction's
@@ -440,7 +461,7 @@ impl<'a> Transposer<'a> {
                     self.window(&beneath, own, &function, cotangent, &mut rel, &mut width)?,
                 );
             }
-            self.region_once(&beneath, rel, seeds)?;
+            self.region_once(&beneath, rel, seeds, &Factor::default())?;
         }
         Ok(())
     }
@@ -580,14 +601,7 @@ impl<'a> Transposer<'a> {
         kind: JoinType,
     ) -> Result<Rel> {
         if left_keys.is_empty() {
-            return Ok(Rel {
-                rel_type: Some(RelType::Cross(Box::new(CrossRel {
-                    common: None,
-                    left: Some(Box::new(left)),
-                    right: Some(Box::new(right)),
-                    advanced_extension: None,
-                }))),
-            });
+            return Ok(cross(left, right));
         }
         // IS NOT DISTINCT FROM, so a NULL group keeps its gradient.
         let same = self.ext.anchor(Function::IsNotDistinctFrom);
@@ -612,16 +626,18 @@ impl<'a> Transposer<'a> {
         base: Rel,
         seeds: Vec<(usize, Expression)>,
     ) -> Result<()> {
-        self.region_once(region, base, seeds)?;
+        self.region_once(region, base, seeds, &Factor::default())?;
         self.windows()
     }
 
-    /// [`Self::region`], leaving the windows it reaches gathered.
+    /// [`Self::region`], leaving the windows it reaches gathered. With
+    /// `factor`, each contribution is multiplied by it.
     pub(crate) fn region_once(
         &mut self,
         region: &Region,
         base: Rel,
         seeds: Vec<(usize, Expression)>,
+        factor: &Factor,
     ) -> Result<()> {
         self.check_rankings_are_total(region)?;
         let mut width = width(&base)?;
@@ -724,6 +740,7 @@ impl<'a> Transposer<'a> {
                 needed.extend(self.slot_dims(region, slot)?.iter().map(|d| offset + d));
                 needed.extend(cols.values().copied());
             }
+            needed.extend(factor.reads());
             let needed: Vec<usize> = needed.into_iter().collect();
             let name = format!("{}region_{}", self.f.namespace, self.steps_made());
             let names: Vec<String> = (0..needed.len()).map(|i| format!("c{i}")).collect();
@@ -739,12 +756,12 @@ impl<'a> Transposer<'a> {
                     .expect("a column materialized above")
             };
             for (slot, cols) in at_inputs {
-                self.broadcast(region, &read, slot, &cols, &at)?;
+                self.broadcast(region, &read, slot, &cols, factor, &at)?;
             }
             return Ok(());
         }
         for (slot, cols) in at_inputs {
-            self.broadcast(region, &rel, slot, &cols, &|c| c)?;
+            self.broadcast(region, &rel, slot, &cols, factor, &|c| c)?;
         }
         Ok(())
     }
@@ -899,12 +916,14 @@ impl<'a> Transposer<'a> {
     /// `at` maps a column of the region (with its cotangents) to its column
     /// in `rel`, which is the region itself or the columns of it a region
     /// step materialized.
+    /// Each sum is then multiplied by `factor` (see [`crate::totals`]).
     fn broadcast(
         &mut self,
         region: &Region,
         rel: &Rel,
         slot: usize,
         cols: &BTreeMap<usize, usize>,
+        factor: &Factor,
         at: &dyn Fn(usize) -> usize,
     ) -> Result<()> {
         let s = &region.slots[slot];
@@ -914,12 +933,17 @@ impl<'a> Transposer<'a> {
         let dims = self.slot_dims(region, slot)?;
         let sum = self.ext.anchor(Function::Sum);
         let groupings = dims.iter().map(|d| field(at(offset + d))).collect();
-        let measures = cols.values().map(|&c| (sum, vec![field(at(c))])).collect();
+        let mut measures: Vec<_> = cols.values().map(|&c| (sum, vec![field(at(c))])).collect();
+        measures.extend(factor.measures(&mut self.ext, at));
+        let mut grouped = aggregate(rel.clone(), groupings, measures);
+        if !factor.is_one() {
+            grouped = self.multiplied(grouped, dims.len(), cols.len(), factor)?;
+        }
         self.contributions
             .entry(s.input)
             .or_default()
             .push(Contribution {
-                rel: aggregate(rel.clone(), groupings, measures),
+                rel: grouped,
                 cols: cols.keys().copied().collect(),
             });
         Ok(())
