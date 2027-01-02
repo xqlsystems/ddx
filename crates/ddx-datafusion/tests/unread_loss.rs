@@ -236,6 +236,18 @@ async fn the_gradient_is_that_of_a_loss_that_is_computed() {
             "x JOIN w ON x.i = w.i JOIN x AS y ON y.i = w.g",
             vec!["w.val", "x.a"],
         ),
+        // Groups of a join by a computed key, of tables and of aggregates.
+        (
+            "SUM(v * v)",
+            "(SELECT SUM(x.a * w.val) AS v FROM x JOIN w ON x.i = w.i GROUP BY x.i + 1)",
+            vec!["w.val", "x.a"],
+        ),
+        (
+            "SUM(v * v)",
+            "(SELECT SUM(a.v * b.v * c.v) AS v FROM m AS a JOIN m AS b ON a.g = b.g \
+             JOIN m AS c ON b.g = c.g GROUP BY a.g + 1)",
+            vec!["w.val"],
+        ),
         // A window over the loss's one row, not over its groups.
         (
             "SUM(val * val) / COUNT(*) * ROW_NUMBER() OVER ()",
@@ -299,7 +311,8 @@ async fn the_gradient_is_that_of_a_loss_that_is_computed() {
             };
             for call in calls {
                 let sql = format!(
-                    "WITH l AS (SELECT {loss} AS l FROM {from}), c AS (SELECT 2.0 AS l) \
+                    "WITH m AS (SELECT g, AVG(val) AS v FROM w GROUP BY g), \
+                     l AS (SELECT {loss} AS l FROM {from}), c AS (SELECT 2.0 AS l) \
                      SELECT i, {} AS d FROM {table} ORDER BY i",
                     call.replace("{of}", of)
                 );

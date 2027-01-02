@@ -54,10 +54,10 @@ use substrait::proto::join_rel::JoinType;
 use substrait::proto::{Expression, FunctionArgument, Rel};
 
 use crate::elementwise::{depends, Elementwise};
-use crate::emit::{aggregate, cross, join, project};
+use crate::emit::{aggregate, cross, join, project, select};
 use crate::error::{AdError, Result};
 use crate::expr::{
-    as_number, call, field, fields_of, if_then, lit_f64, map_fields, null_f64, window,
+    as_field, as_number, call, field, fields_of, if_then, lit_f64, map_fields, null_f64, window,
 };
 use crate::forward::{subquery_rounds, width, Def, Forward, Input, Output, Region};
 use crate::functions::{Extensions, Function};
@@ -588,9 +588,9 @@ impl<'a> Transposer<'a> {
         crate::reduce::attains(&mut self.ext, field(arg), field(extreme), tolerant)
     }
 
-    /// Join `left` (whose columns before `left_width` are a region's) to
-    /// `right`, by `kind`, on `left_keys[k] = right column right_keys[k]`, null-safely; a
-    /// cross join when there are no keys.
+    /// Join `left` (`left_width` columns) to `right`, by `kind`, on
+    /// `left_keys[k] = right column right_keys[k]`, null-safely; a cross join
+    /// when there are no keys.
     pub fn join_on(
         &mut self,
         left: Rel,
@@ -603,16 +603,36 @@ impl<'a> Transposer<'a> {
         if left_keys.is_empty() {
             return Ok(cross(left, right));
         }
+        // Computed keys are columns first. DataFusion 55 fails to plan a join
+        // on `s.k + 1` where the other side has a column of that name and two
+        // of this side's share one.
+        let mut computed = Vec::new();
+        let keys: Vec<Expression> = left_keys
+            .into_iter()
+            .map(|key| {
+                if as_field(&key).is_some() {
+                    return key;
+                }
+                computed.push(key);
+                field(left_width + computed.len() - 1)
+            })
+            .collect();
+        let at = left_width + computed.len();
         // IS NOT DISTINCT FROM, so a NULL group keeps its gradient.
         let same = self.ext.anchor(Function::IsNotDistinctFrom);
         let and = self.ext.anchor(Function::And);
-        let cond = left_keys
+        let cond = keys
             .into_iter()
             .zip(right_keys)
-            .map(|(key, &r)| call(same, vec![key, field(left_width + r)]))
+            .map(|(key, &r)| call(same, vec![key, field(at + r)]))
             .reduce(|a, b| call(and, vec![a, b]))
             .expect("at least one key");
-        Ok(join(left, right, cond, kind))
+        if computed.is_empty() {
+            return Ok(join(left, right, cond, kind));
+        }
+        let end = at + width(&right)?;
+        let joined = join(project(left, computed), right, cond, kind);
+        Ok(select(joined, (0..left_width).chain(at..end).collect()))
     }
 
     /// The transpose of a recomputed region, from `seeds` (a column and its
