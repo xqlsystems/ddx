@@ -909,19 +909,55 @@ def test_a_later_prepared_call_asks_the_planner_for_nothing(ad, con):
 def test_the_planner_copies_only_the_tables_it_plans_a_read_of(ad, con, monkeypatch):
     # No later step reads a value or a gradient, and the second statement's
     # plan doesn't either, so the planner never needs, or gets, a copy of
-    # one: only of what the steps save and pass back.
+    # one: only of what the steps save and pass back, such as `s`, which two
+    # of the backward steps read.
     backend = ad._backend(con)
     planner = backend._planner = Spy(backend._planner)
     spy = Spy(con)
     monkeypatch.setattr(ad.DuckDBBackend, "con", property(lambda self: spy))
-    got = [pairs(rel) for rel in ad.sql_all(con, [GRAD, GRAD.replace("val * val * val", "val * val")])]
-    assert got == [[(0, 3.0), (1, 12.0), (2, 0.75)], [(0, 2.0), (1, -4.0), (2, 1.0)]]
+    of = lambda s: (
+        f"WITH s AS (SELECT SUM({s}) AS s FROM w), loss AS (SELECT SUM(w.val / s.s) AS l FROM w CROSS JOIN s) "
+        "SELECT i, grad(loss, val) FROM w"
+    )
+    got = [dict(pairs(rel)) for rel in ad.sql_all(con, [of("val * val"), of("val * val * val")])]
+    # Σ val = -0.5, so ∂l/∂val = 1 / s + 0.5 s' / s².
+    vals = list(enumerate([1.0, -2.0, 0.5]))
+    assert got[0] == pytest.approx({i: 1 / 5.25 + 0.5 * 2 * v / 5.25**2 for i, v in vals})
+    assert got[1] == pytest.approx({i: -1 / 6.875 + 0.5 * 3 * v * v / 6.875**2 for i, v in vals})
     made = lambda sent: [s.split()[5] for s in sent if s.startswith("CREATE OR REPLACE TEMP TABLE")]
     written, copied = made(spy.sent), made(planner.sent)
     results = [n for n in written if "_value" in n or "_grad_" in n]
-    assert len(results) == 4
+    assert len(results) == 2 and not any("_value" in n for n in written)
     assert copied and set(copied) <= set(written) - set(results)
     assert not ddx_tables(con)
+
+
+def test_a_statement_that_does_not_read_its_loss_does_not_compute_it(ad, con, monkeypatch):
+    spy = Spy(con)
+    monkeypatch.setattr(ad.DuckDBBackend, "con", property(lambda self: spy))
+    halves = GRAD.replace("SUM(val * val * val)", "-SUM(val * val) / 2")
+    step = ad.prepare(con, [halves])
+    for run in (lambda: ad.sql(con, halves), lambda: step()[0], lambda: step()[0]):
+        spy.sent.clear()
+        assert pairs(run()) == [(0, -1.0), (1, 2.0), (2, -0.5)]
+        made = [s.split()[5] for s in spy.sent if s.startswith("CREATE OR REPLACE TEMP TABLE")]
+        assert len(made) == 1 and "_grad_" in made[0]
+
+
+@pytest.mark.parametrize(
+    "loss, by_hand",
+    [
+        ("sqrt(SUM(val * val))", lambda v: v / math.sqrt(5.25)),
+        ("AVG(val * val)", lambda v: 2 * v / 3),
+        ("SUM(val * val) / SUM(i)", lambda v: 2 * v / 3),
+        # The window is over the loss's one row, not over its groups.
+        ("SUM(val * val) / COUNT(*) * ROW_NUMBER() OVER ()", lambda v: 2 * v / 3),
+        ("SUM(SUM(val * val)) OVER (ORDER BY COUNT(*))", lambda v: 2 * v),
+    ],
+)
+def test_a_loss_computed_from_its_gradient_s_groups(ad, con, loss, by_hand):
+    got = dict(pairs(ad.sql(con, GRAD.replace("SUM(val * val * val)", loss))))
+    assert got == pytest.approx({i: by_hand(v) for i, v in enumerate([1.0, -2.0, 0.5])})
 
 
 def test_an_sql_call_reads_the_connection_s_catalog_once(ad, con, monkeypatch):

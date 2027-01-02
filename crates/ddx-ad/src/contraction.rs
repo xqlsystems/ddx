@@ -106,6 +106,7 @@ use crate::forward::{
 };
 use crate::functions::Function;
 use crate::optics::{subqueries, Fold};
+use crate::totals::Factor;
 use crate::transpose::{Contribution, Transposer};
 
 /// A subtree of a region's join tree that is not itself an inner join: its
@@ -862,7 +863,7 @@ impl Transposer<'_> {
         // A NULL factor of x leaves its rows nothing to pass on: the guard
         // the general rule applies to each joined row, once per row of x.
         let seed = self.skips_null(factor_col, field(t_at + t_value));
-        self.region_once(&region, base, vec![(factor_col, seed)])
+        self.region_once(&region, base, vec![(factor_col, seed)], &Factor::default())
     }
 }
 

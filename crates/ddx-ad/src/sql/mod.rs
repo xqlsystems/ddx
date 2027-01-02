@@ -132,7 +132,7 @@ mod tests;
 mod views;
 
 pub use cache::Programs;
-pub use prepare::{prepare, Prepared};
+pub use prepare::{prepare, prepare_with, Prepared};
 pub(crate) use rewrite::quote;
 pub use rewritten::{rewrite, Rewritten};
 pub use views::view_probe;

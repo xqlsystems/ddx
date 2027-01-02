@@ -25,11 +25,12 @@ pub(super) struct Trace<C> {
     pub drops: Drops,
 }
 
-/// The tables `program` leaves for the statements to read: its value, then
-/// its gradients.
+/// The tables `program` leaves for the statements to read: its value, if it
+/// computes it, then its gradients.
 pub(super) fn results(program: &dyn Built) -> impl Iterator<Item = String> + '_ {
-    std::iter::once(program.value().step.clone())
-        .chain(program.gradients().iter().map(|g| g.step.clone()))
+    (0..program.step_count())
+        .map(|i| program.step(i).name.clone())
+        .filter(|name| program.is_result(name))
 }
 
 /// Statements whose `grad`, `vjp` and `jvp` calls were computed once by
@@ -49,6 +50,8 @@ pub(super) fn results(program: &dyn Built) -> impl Iterator<Item = String> + '_ 
 pub struct Prepared<C = ()> {
     /// Each job's program, in order, with what its run did.
     jobs: Vec<(Box<dyn Built>, Trace<C>)>,
+    /// Do the programs compute their queries' values?
+    primals: bool,
     statements: Vec<String>,
     /// The engine's session, as [`prepare`] found it.
     session: Option<String>,
@@ -78,15 +81,32 @@ type Preparing<B> =
 /// [`Rewritten::release`] keeps no program, in whichever `programs` it is
 /// given). If anything fails, it drops every table it wrote, and nothing
 /// is prepared.
+///
+/// Unlike `rewrite`, each run also computes the value of each query a call
+/// differentiates, for [`Prepared::primals`]; [`prepare_with`] can leave it
+/// out.
 pub fn prepare<'a, B: Backend>(
     backend: &'a mut B,
     statements: &[&str],
     dialect: &dyn Dialect,
 ) -> impl Future<Output = Preparing<B>> + Send + 'a {
+    prepare_with(backend, statements, dialect, true)
+}
+
+/// [`prepare`], computing the values [`Prepared::primals`] reads only if
+/// `primals`. A `grad` seldom needs its loss, so a caller that does not read
+/// it saves the scan that computes it.
+pub fn prepare_with<'a, B: Backend>(
+    backend: &'a mut B,
+    statements: &[&str],
+    dialect: &dyn Dialect,
+    primals: bool,
+) -> impl Future<Output = Preparing<B>> + Send + 'a {
     // Parsed and planned before the first await, as in `rewrite`.
     let planned = plan::Derivatives::plan(statements, dialect);
     async move {
         let mut planned = planned.map_err(RunError::Refused)?;
+        planned.primals = primals;
         let session = backend.session_key().await.map_err(RunError::Engine)?;
         let (mut tables, mut keys, mut traces) = (Vec::new(), Vec::new(), Vec::new());
         let result = run_all(
@@ -104,6 +124,7 @@ pub fn prepare<'a, B: Backend>(
         };
         let prepared = Prepared {
             jobs: planned.into_built().into_iter().zip(traces).collect(),
+            primals,
             statements: statements.clone(),
             session,
         };
@@ -174,11 +195,13 @@ impl<C: Send + Sync> Prepared<C> {
     /// query of its own. There is one per distinct derivative, which calls
     /// of the same one share, in the order they run: a derivative that
     /// reads another comes after it. Each table holds the current run's
-    /// rows, until its [`Rewritten::release`].
+    /// rows, until its [`Rewritten::release`]. Empty if [`prepare_with`] was
+    /// told to leave them out.
     #[must_use]
     pub fn primals(&self) -> Vec<crate::tables::OutputTable> {
         self.jobs
             .iter()
+            .filter(|_| self.primals)
             .map(|(program, _)| program.value().clone())
             .collect()
     }

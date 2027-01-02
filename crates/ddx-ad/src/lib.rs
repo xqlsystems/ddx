@@ -103,6 +103,7 @@ mod sql;
 mod tables;
 mod tangent;
 mod to_sql;
+mod totals;
 mod transpose;
 
 // Public only with the `internals` feature (see the crate docs).
@@ -139,7 +140,7 @@ pub use program::{
 };
 pub use relation::ColumnRef;
 pub use run::{run, Backend, Program, RunError};
-pub use sql::{prepare, rewrite, view_probe, Prepared, Programs, Rewritten};
+pub use sql::{prepare, prepare_with, rewrite, view_probe, Prepared, Programs, Rewritten};
 pub use tables::{InputTable, Of, OutputTable, Tangent};
 pub use to_sql::{to_sql, Dialect};
 #[cfg(feature = "internals")]

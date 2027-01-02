@@ -80,6 +80,7 @@ functions! {
     Gte => "gte",
     Equal => "equal",
     IsNull => "is_null",
+    IsNotNull => "is_not_null",
     IsNotDistinctFrom => "is_not_distinct_from",
     And => "and",
     Or => "or",
@@ -337,6 +338,16 @@ impl Extensions {
             name: name.to_string(),
         });
         anchor
+    }
+
+    /// The name behind `anchor`, as declared.
+    #[must_use]
+    pub fn name(&self, anchor: u32) -> Option<&str> {
+        let d = self
+            .declarations
+            .iter()
+            .find(|d| d.function_anchor == anchor)?;
+        Some(&d.name)
     }
 
     /// The declarations, for a plan's `extensions` list: the input plan's,

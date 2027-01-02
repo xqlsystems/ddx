@@ -527,9 +527,11 @@ impl Prepared {
             // Not yet prepared, or a view has changed since.
             None => {
                 let statements: Vec<&str> = self.statements.iter().map(String::as_str).collect();
-                let (p, out) = ddx_ad::prepare(&mut engine, &statements, &GenericDialect {})
-                    .await
-                    .map_err(from_run_error)?;
+                // Nothing here gives the caller the losses to read.
+                let (p, out) =
+                    ddx_ad::prepare_with(&mut engine, &statements, &GenericDialect {}, false)
+                        .await
+                        .map_err(from_run_error)?;
                 *prepared = Some(p);
                 out
             }

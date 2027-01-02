@@ -901,7 +901,9 @@ def prepare(
         if in_place:
             raise ValueError("in_place is for a DataFusion SessionContext; DuckDB plans each step on every call")
         return on_duckdb.prepare(ctx, statements)
-    prepared = Prepared(DataFusionBackend(ctx, in_place=in_place), statements, dialect or "datafusion")
+    prepared = Prepared(
+        DataFusionBackend(ctx, in_place=in_place), statements, dialect or "datafusion", primals=False
+    )
     lock = threading.Lock()
 
     def run() -> list:

@@ -94,6 +94,9 @@ pub(super) struct Derivatives {
     statements: Vec<Text>,
     planned: Vec<Planned>,
     built: Vec<Box<dyn Built>>,
+    /// Whether a `grad` or `vjp` program computes its query's value too,
+    /// which no statement reads: for [`crate::Prepared::primals`].
+    pub primals: bool,
 }
 
 impl Derivatives {
@@ -114,6 +117,7 @@ impl Derivatives {
             statements: texts,
             planned,
             built: Vec::new(),
+            primals: false,
         })
     }
 
@@ -153,6 +157,7 @@ impl Derivatives {
             )));
         }
         let p = &self.planned[job.index];
+        let options = &options.clone().value_unread(!self.primals);
         let needs = p.query.needs();
         let inner: Vec<&dyn Differentiable> = needs
             .iter()

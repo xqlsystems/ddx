@@ -179,8 +179,9 @@ class Rewritten:
     #: Each statement, its ``grad``, ``vjp`` and ``jvp`` calls replaced by
     #: reads of what their programs computed; one with no call, as it was.
     statements: list
-    #: The tables the statements read: the programs' values and gradients,
-    #: and the cotangents and tangents registered for them.
+    #: The tables the programs left (gradients, a ``jvp``'s value with its
+    #: tangents, and the values :attr:`Prepared.primals` reads), and the
+    #: cotangents and tangents registered for them.
     tables: list
     backend: "Backend"
     _release: object = field(repr=False, compare=False)
@@ -257,15 +258,26 @@ class Prepared:
     ``session_key`` gets them prepared on every run.
 
     Every run writes the same tables, so runs must not overlap: release one
-    run's :class:`Rewritten` before the next."""
+    run's :class:`Rewritten` before the next.
 
-    def __init__(self, backend: "Backend", statements: Sequence[str], dialect: str = "datafusion"):
+    With ``primals=False``, a run does not compute the losses that
+    :attr:`primals` reads."""
+
+    def __init__(
+        self,
+        backend: "Backend",
+        statements: Sequence[str],
+        dialect: str = "datafusion",
+        *,
+        primals: bool = True,
+    ):
         # As in rewrite: a str would be a statement per character.
         if isinstance(statements, str):
             raise TypeError("statements is a list of SQL statements; to prepare one, pass [statement]")
         self.backend = backend
         self.statements = list(statements)
         self.dialect = dialect
+        self._primals = primals
         self._prepared = None
 
     @property
@@ -276,6 +288,8 @@ class Prepared:
         of the same one share, in the order they run: a derivative that
         reads another comes after it. Each table holds the current run's
         rows, until the run is released."""
+        if not self._primals:
+            raise RuntimeError("the statements were prepared with primals=False")
         if self._prepared is None:
             raise RuntimeError("run the prepared statements before reading their primals")
         return self._prepared.primals
@@ -289,7 +303,7 @@ class Prepared:
         wrote."""
         ran = None if self._prepared is None else self._prepared.run(self.backend)
         if ran is None:
-            prepared, out, tables, release = _prepare(self.backend, self.statements, self.dialect)
+            prepared, out, tables, release = _prepare(self.backend, self.statements, self.dialect, self._primals)
             self._prepared = prepared
         else:
             out, tables, release = ran
@@ -300,10 +314,12 @@ class Prepared:
         return f"Prepared({len(self.statements)} statements, {state})"
 
 
-def prepare(backend: "Backend", statements: Sequence[str], dialect: str = "datafusion") -> Prepared:
+def prepare(
+    backend: "Backend", statements: Sequence[str], dialect: str = "datafusion", *, primals: bool = True
+) -> Prepared:
     """``statements``, prepared to run again on ``backend``: see
     :class:`Prepared`. Nothing runs until :meth:`Prepared.run`."""
-    return Prepared(backend, statements, dialect)
+    return Prepared(backend, statements, dialect, primals=primals)
 
 
 # Single-sourced from the installed distribution metadata, which maturin fills

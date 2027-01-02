@@ -133,7 +133,8 @@ fn splice(rel: Rel) -> Vec<Rel> {
 /// last back, so each step keeps only the columns some later step reads (the
 /// value and the gradients keep all theirs); fuse each; inline each step
 /// that one later step reads once; then split the steps too deep for a
-/// consumer.
+/// consumer. A step nothing reads (what only a value left out needed) is
+/// dropped.
 pub(crate) fn backward_program(program: &mut BackwardProgram) {
     for c in program.checks.iter_mut() {
         plan(&mut c.plan.0);
@@ -161,10 +162,11 @@ pub(crate) fn backward_program(program: &mut BackwardProgram) {
         } else {
             &mut program.backward_steps[i - n_forward]
         };
-        let narrowed = !keep.contains(&step.name) && {
-            let used = read.get(&step.name).cloned().unwrap_or_default();
-            prune::prune_plan_to_names(&mut step.plan.0, &used)
-        };
+        if !keep.contains(&step.name) && !read.contains_key(&step.name) {
+            continue;
+        }
+        let narrowed = !keep.contains(&step.name)
+            && prune::prune_plan_to_names(&mut step.plan.0, &read[&step.name]);
         if narrowed {
             fuse::fuse_plan(&mut step.plan.0);
         } else {
@@ -172,6 +174,9 @@ pub(crate) fn backward_program(program: &mut BackwardProgram) {
         }
         note_reads(&step.plan, &mut read);
     }
+    let runs = |s: &Step| keep.contains(&s.name) || read.contains_key(&s.name);
+    program.forward_steps.retain(runs);
+    program.backward_steps.retain(runs);
     inline_program(program, &keep);
     steps(&mut program.forward_steps);
     steps(&mut program.backward_steps);

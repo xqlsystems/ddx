@@ -203,7 +203,11 @@ impl Table {
             .iter()
             .map(|d| Field::new(d, self.key_type.data_type(), true))
             .collect();
-        fields.push(Field::new("val", DataType::Float64, true));
+        // An engine may plan a column declared NOT NULL its own way, so a
+        // table without NULL values declares it, unless its name starts with
+        // `b`. By name, since a table keeps its schema as its rows change.
+        let nullable = self.vals.iter().any(Option::is_none) || self.name.starts_with('b');
+        fields.push(Field::new("val", DataType::Float64, nullable));
         let mut cols: Vec<ArrayRef> = (0..self.dims.len())
             .map(|k| {
                 self.key_type
